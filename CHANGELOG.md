@@ -1,0 +1,314 @@
+# Changelog
+
+## [0.1.44] - 2026-11-16
+
+### Changed
+
+- Group and align the viewer toolbar controls, with separate rows for pending rotations and folder errors.
+
+## [0.1.43] - 2026-11-16
+
+### Added
+
+- Close the annotation editor with a visible Cancel button or Escape; confirm before discarding unsaved marks.
+
+## [0.1.42] - 2026-11-16
+
+### Changed
+
+- Open a visible animation frame for annotation without re-reading the source file.
+- Reduce temporary memory use while preparing PNG images for annotation.
+
+## [0.1.41] - 2026-11-16
+
+### Added
+
+- Play animated PNG images and annotate the frame visible when editing begins.
+
+## [0.1.40] - 2026-11-16
+
+### Added
+
+- Play animated GIF and WebP images, and annotate the frame visible when editing begins.
+
+## [0.1.39] - 2026-11-16
+
+### Fixed
+
+- Show and annotate the default frame of animated PNG files when the system image decoder cannot open the animation.
+
+## [0.1.38] - 2026-11-16
+
+### Fixed
+
+- Retry image and thumbnail reads when file revision information arrives during loading, avoiding outdated cached previews.
+
+## [0.1.37] - 2026-11-16
+
+### Fixed
+
+- Show folder-opening errors in a readable dialog instead of clipping the message in the viewer.
+
+## [0.1.36] - 2026-11-16
+
+### Fixed
+
+- Start preloading newly discovered neighboring images when the current image finished loading before the folder listing.
+
+## [0.1.35] - 2026-11-16
+
+### Changed
+
+- Keep useful nearby image preloads running when browsing, while canceling work for images that have moved out of range.
+
+## [0.1.34] - 2026-11-15
+
+### Fixed
+
+- Offer to rebuild newer project versions when running the release build, using the matching build profile.
+- Prevent the rebuild action from restarting Flick while rotations or other windows may contain unsaved edits.
+
+## [0.1.33] - 2026-11-15
+
+### Fixed
+
+- Preserve the displayed orientation when saving rotated PNG images that contain EXIF orientation metadata.
+
+## [0.1.32] - 2026-11-15
+
+### Fixed
+
+- Keep the loading message visible until a video is actually ready, including when a slow connection delays the first frame.
+- Show a concise message when video playback fails, with diagnostic details available on hover.
+
+## [0.1.31] - 2026-11-15
+
+### Fixed
+
+- Cancel outstanding folder, image, and video work when a viewer window closes, and release its video playback resources.
+
+## [0.1.30] - 2026-11-15
+
+### Fixed
+
+- Show saved rotation copies in the filmstrip and folder grid without reopening the folder, including while discovery is still in progress.
+
+## [0.1.29] - 2026-11-15
+
+### Added
+
+- Delete a selected annotation with Delete or Backspace.
+
+### Fixed
+
+- Show the selected annotation’s color, stroke width, and text size in the style controls before editing it.
+
+## [0.1.28] - 2026-11-15
+
+### Changed
+
+- Slide the filmstrip to keep the current thumbnail visible, respecting the system animation setting and manual scrolling.
+
+## [0.1.27] - 2026-11-15
+
+### Fixed
+
+- Avoid enlarging small images during loading, reducing memory use and texture upload work when browsing. Decode image data on cancellable background workers.
+
+## [0.1.26] - 2026-11-15
+
+### Fixed
+
+- Offer a folder retry when an image read fails because its network connection was lost.
+- Attempt to reconnect an unmounted remote folder when retrying, while retaining the current image.
+
+## [0.1.25] - 2026-11-15
+
+### Changed
+
+- Merge discovered folder entries in batches with less repeated work, improving large mixed-media folder browsing.
+
+## [0.1.24] - 2026-11-15
+
+### Changed
+
+- Render annotation exports in the background and show when saving is in progress.
+
+### Fixed
+
+- Keep the annotation window open while a save is running and retain the editable draft if rendering or writing fails.
+
+## [0.1.23] - 2026-11-15
+
+### Changed
+
+- Prepare bounded rotation previews in the background and reuse them when the viewer or filmstrip refreshes. Full-resolution source data remains available for saving.
+
+### Fixed
+
+- Report animated PNGs as unsupported before creating a pending static rotation.
+
+## [0.1.22] - 2026-11-15
+
+### Added
+
+- Open the selected thumbnails’ rotation menu with Shift+F10 when the filmstrip has focus.
+
+## [0.1.21] - 2026-11-15
+
+### Added
+
+- Open folder paths and URIs directly in the media grid, with the first item selected as contents arrive.
+
+### Fixed
+
+- Allow retrying a folder that could not be opened before any images were discovered.
+
+## [0.1.20] - 2026-11-15
+
+### Changed
+
+- Group rotation actions in a compact Rotate menu so editing controls fit narrower windows.
+- Keep Enter and arrow keys available to open menus and focused controls.
+- Keep annotation actions accessible on smaller windows.
+
+### Fixed
+
+- Keep the annotation and text-edit windows open until they are closed.
+- Make Shift-click ranges and Ctrl-click selection visible and reliable.
+
+## [0.1.19] - 2026-11-15
+
+### Added
+
+- Reuse private, revision-aware disk thumbnails with a 128 MiB size limit.
+
+## [0.1.18] - 2026-11-15
+
+### Changed
+
+- Populate folder contents in cancellable batches while preserving the current image.
+- Detect changed file metadata when a folder is listed and invalidate outdated memory previews.
+
+### Added
+
+- Show a retry action when folder discovery fails.
+
+## [0.1.17] - 2026-11-15
+
+### Added
+
+- Browse the folder in an image and video grid, and play videos inside Flick.
+
+## [0.1.16] - 2026-11-15
+
+### Changed
+
+- Improve zoom and panning in the viewer and annotation editor.
+- Keep the displayed thumbnail in view and mark it separately from the selection.
+- Select or clear filmstrip thumbnails with Ctrl+A and Escape.
+
+## [0.1.15] - 2026-11-15
+
+### Changed
+
+- Load images and visible thumbnails asynchronously, preload nearby images, limit background work, and discard stale results.
+
+## [0.1.14] - 2026-11-15
+
+### Added
+
+- Save annotations as a PNG copy or explicitly overwrite eligible PNG and JPEG images.
+
+### Changed
+
+- Reopen saved annotations in the viewer and check the source revision before overwriting.
+
+## [0.1.13] - 2026-11-15
+
+### Added
+
+- Preview and apply image rotations with copy and replace options.
+
+## [0.1.12] - 2026-11-15
+
+### Changed
+
+- Began the safe rotation and batch saving pipeline.
+
+## [0.1.11] - 2026-11-15
+
+### Added
+
+- Add annotation tool selection, shape and line handles, an image eyedropper, and text editing.
+
+## [0.1.10] - 2026-11-15
+
+### Added
+
+- Open an annotation editor with drawing tools and save a PNG copy.
+
+## [0.1.9] - 2026-11-15
+
+### Changed
+
+- Began the image-coordinate drawing engine for the planned annotation editor.
+
+## [0.1.8] - 2026-11-15
+
+### Added
+
+- Zoom images with Ctrl+scroll and return to fit with the Fit button or Ctrl+0.
+
+## [0.1.7] - 2026-11-15
+
+### Added
+
+- Show the number of selected thumbnails when more than one is selected.
+
+## [0.1.6] - 2026-11-15
+
+### Changed
+
+- Allow selecting multiple thumbnails while browsing images.
+
+## [0.1.5] - 2026-11-15
+
+### Added
+
+- Open the image context menu with Shift+F10.
+
+## [0.1.4] - 2026-11-15
+
+### Changed
+
+- Scroll horizontally through thumbnails with the mouse wheel over the filmstrip.
+
+## [0.1.3] - 2026-11-15
+
+### Added
+
+- Resize and hide the thumbnail strip, with preferences saved between launches.
+
+## [0.1.2] - 2026-11-15
+
+### Added
+
+- Show or hide the bottom strip with the thumbnail button or Ctrl+T.
+- Display image previews in the bottom strip.
+
+## [0.1.1] - 2026-11-15
+
+### Added
+
+- Show the running build's version in the viewer.
+- Offer to rebuild and restart when the local project has a newer version.
+- Scroll up or down over the image to browse the previous or next image.
+
+## [0.1.0] - 2026-11-15
+
+### Added
+
+- Open images from a file chooser, the command line, or a registered desktop launcher.
+- Browse folder images in natural filename order using the arrow keys or the bottom strip.
+- Open the image's parent folder from the right-click menu.

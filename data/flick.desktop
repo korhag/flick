@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flick
+GenericName=Image Viewer
+Exec=flick %f
+Icon=io.github.flick.Viewer
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;

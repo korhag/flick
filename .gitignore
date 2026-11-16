@@ -1,0 +1,12 @@
+# Cargo build output
+/target/
+
+# Flick data if XDG cache and config directories are set inside the checkout
+/.cache/flick/
+/.config/flick/
+
+# Editor and desktop metadata
+*.swp
+*.swo
+*~
+.DS_Store

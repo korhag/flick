@@ -1,0 +1,2095 @@
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    process::Command,
+    rc::Rc,
+};
+
+mod animated;
+mod annotation;
+mod disk_cache;
+mod editor;
+mod grid;
+mod media;
+mod png;
+mod rotation;
+mod rotation_ui;
+mod update;
+mod video;
+mod viewport;
+
+#[cfg(test)]
+static TEST_MAIN_CONTEXT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn show_thumbnail_menu(
+    ui: &Rc<rotation_ui::RotationUi>,
+    parent: &impl IsA<gtk::Widget>,
+    position: (i32, i32),
+    files: Vec<gio::File>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let menu = gtk::Popover::new();
+    menu.set_parent(parent);
+    let entries = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    entries.append(&gtk::Label::new(Some(&format!("{} selected", files.len()))));
+    for (label, turns) in [("Rotate Left", 3), ("Rotate Right", 1), ("Rotate 180°", 2)] {
+        let button = gtk::Button::with_label(label);
+        let ui = ui.clone();
+        let files = files.clone();
+        let menu = menu.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
+            ui.rotate(files.clone(), turns);
+        });
+        entries.append(&button);
+    }
+    menu.set_child(Some(&entries));
+    let weak_menu = menu.downgrade();
+    let menu_open = ui.state.borrow().thumbnail_menu_open.clone();
+    menu_open.set(true);
+    menu.connect_closed(move |_| {
+        menu_open.set(false);
+        if let Some(menu) = weak_menu.upgrade() {
+            menu.unparent();
+        }
+    });
+    menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
+        position.0, position.1, 1, 1,
+    )));
+    menu.popup();
+}
+
+fn save_filmstrip_settings(visible: bool, height: i32) {
+    let directory = glib::user_config_dir().join("flick");
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!("Could not save thumbnail settings: {error}");
+        return;
+    }
+    let settings = glib::KeyFile::new();
+    let _ = settings.load_from_file(directory.join("settings.ini"), glib::KeyFileFlags::NONE);
+    settings.set_boolean("Filmstrip", "visible", visible);
+    settings.set_integer("Filmstrip", "height", height);
+    if let Err(error) = settings.save_to_file(directory.join("settings.ini")) {
+        eprintln!("Could not save thumbnail settings: {error}");
+    }
+}
+
+fn save_grid_size(height: i32) {
+    let directory = glib::user_config_dir().join("flick");
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!("Could not save grid settings: {error}");
+        return;
+    }
+    let settings = glib::KeyFile::new();
+    let _ = settings.load_from_file(directory.join("settings.ini"), glib::KeyFileFlags::NONE);
+    settings.set_integer("Grid", "height", height);
+    if let Err(error) = settings.save_to_file(directory.join("settings.ini")) {
+        eprintln!("Could not save grid settings: {error}");
+    }
+}
+
+#[derive(Default)]
+struct State {
+    images: Vec<gio::File>,
+    current: usize,
+    selection: Option<gtk::MultiSelection>,
+    selection_anchor: Option<String>,
+    thumbnail_menu_open: Rc<Cell<bool>>,
+    pending: HashMap<String, rotation_ui::Pending>,
+    folder_generation: u64,
+    loader: Rc<media::Loader>,
+    display_cancel: Option<gio::Cancellable>,
+    display_generation: u64,
+    displayed_uri: Option<String>,
+    animation: Option<animated::Playback>,
+    animation_frame: Option<gtk::gdk_pixbuf::Pixbuf>,
+    zoom: Rc<Cell<f64>>,
+    preload_cancel: HashMap<String, gio::Cancellable>,
+    direction: isize,
+    strip: Option<glib::WeakRef<gtk::ListView>>,
+    strip_viewport: Option<glib::WeakRef<gtk::ScrolledWindow>>,
+    strip_animation: Rc<Cell<u64>>,
+    tiles: Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
+    folder_entries: Vec<FolderEntry>,
+    image_model: Option<gtk::StringList>,
+    grid_model: Option<gtk::StringList>,
+    folder_task: Option<glib::JoinHandle<()>>,
+    scan_folder: Option<gio::File>,
+    retry_button: Option<glib::WeakRef<gtk::Button>>,
+    scan_message: Option<glib::WeakRef<gtk::Label>>,
+}
+
+impl State {
+    fn step(&mut self, direction: isize) -> bool {
+        let Some(index) = self.current.checked_add_signed(direction) else {
+            return false;
+        };
+        if index >= self.images.len() {
+            return false;
+        }
+        self.current = index;
+        true
+    }
+}
+
+fn navigate(
+    state: &Rc<RefCell<State>>,
+    picture: &gtk::Picture,
+    label: &gtk::Label,
+    direction: isize,
+) {
+    let changed = {
+        let mut state = state.borrow_mut();
+        state.direction = direction;
+        state.step(direction)
+    };
+    if changed {
+        show(state, picture, label);
+    }
+}
+
+fn is_image(name: &str) -> bool {
+    name.rsplit('.')
+        .next()
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "svg"
+                    | "avif"
+                    | "heic"
+                    | "jxl"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn is_video(name: &str) -> bool {
+    name.rsplit('.').next().is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "ogv" | "mpeg" | "mpg"
+        )
+    })
+}
+
+fn neighboring_images(state: &State) -> Vec<gio::File> {
+    let direction = if state.direction < 0 { -1 } else { 1 };
+    [direction, -direction, direction * 2, -direction * 2]
+        .into_iter()
+        .filter_map(|offset| state.current.checked_add_signed(offset))
+        .filter_map(|index| state.images.get(index).cloned())
+        .collect()
+}
+
+fn retain_preloads(preloads: &mut HashMap<String, gio::Cancellable>, files: &[gio::File]) {
+    let nearby: HashSet<_> = files.iter().map(|file| file.uri().to_string()).collect();
+    preloads.retain(|uri, cancel| {
+        if !nearby.contains(uri) {
+            cancel.cancel();
+            false
+        } else {
+            !cancel.is_cancelled()
+        }
+    });
+}
+
+fn preload_neighbors(state: &Rc<RefCell<State>>) {
+    let (loader, files) = {
+        let mut state = state.borrow_mut();
+        let files = neighboring_images(&state);
+        retain_preloads(&mut state.preload_cancel, &files);
+        (state.loader.clone(), files)
+    };
+    for file in files {
+        let uri = file.uri().to_string();
+        if state.borrow().preload_cancel.contains_key(&uri) || loader.has_cached_display(&uri) {
+            continue;
+        }
+        let cancel = gio::Cancellable::new();
+        state
+            .borrow_mut()
+            .preload_cancel
+            .insert(uri.clone(), cancel.clone());
+        let state = Rc::downgrade(state);
+        let token = cancel.clone();
+        loader.preload_display(file, cancel, move || {
+            if let Some(state) = state.upgrade() {
+                let mut state = state.borrow_mut();
+                if state.preload_cancel.get(&uri) == Some(&token) {
+                    state.preload_cancel.remove(&uri);
+                }
+            }
+        });
+    }
+}
+
+fn visible_scroll_target(
+    current: f64,
+    lower: f64,
+    upper: f64,
+    page: f64,
+    left: f64,
+    right: f64,
+) -> f64 {
+    let margin = 8.0_f64.min(page / 4.0);
+    let delta = if left < margin {
+        left - margin
+    } else if right > page - margin {
+        right - (page - margin)
+    } else {
+        0.0
+    };
+    (current + delta).clamp(lower, (upper - page).max(lower))
+}
+
+fn update_current_tile(state: &Rc<RefCell<State>>) {
+    let (strip, viewport, index, tiles, animation) = {
+        let state = state.borrow();
+        (
+            state.strip.as_ref().and_then(|weak| weak.upgrade()),
+            state
+                .strip_viewport
+                .as_ref()
+                .and_then(|weak| weak.upgrade()),
+            state.current as u32,
+            state.tiles.clone(),
+            state.strip_animation.clone(),
+        )
+    };
+    let mut selected = None;
+    for item in tiles.borrow().iter().filter_map(|item| item.upgrade()) {
+        if let Some(picture) = item.child().and_downcast::<gtk::Picture>() {
+            if item.item().is_some() && item.position() == index {
+                picture.add_css_class("flick-current");
+                selected = Some(picture);
+            } else {
+                picture.remove_css_class("flick-current");
+            }
+        }
+    }
+    let serial = animation.get().wrapping_add(1);
+    animation.set(serial);
+    let (Some(strip), Some(viewport)) = (strip, viewport) else {
+        return;
+    };
+    if !viewport.is_visible() || index >= strip.model().map(|model| model.n_items()).unwrap_or(0) {
+        return;
+    }
+    let Some(bounds) = selected.and_then(|picture| picture.compute_bounds(&viewport)) else {
+        strip.scroll_to(index, gtk::ListScrollFlags::NONE, None);
+        return;
+    };
+    // Recycled tiles can be bound but not allocated yet, especially just
+    // after the strip becomes visible again. Ask GTK to realize those tiles.
+    if bounds.width() < 16.0 || bounds.height() < 16.0 {
+        strip.scroll_to(index, gtk::ListScrollFlags::NONE, None);
+        return;
+    }
+    let adjustment = viewport.hadjustment();
+    let start = adjustment.value();
+    let target = visible_scroll_target(
+        start,
+        adjustment.lower(),
+        adjustment.upper(),
+        adjustment.page_size(),
+        bounds.x() as f64,
+        (bounds.x() + bounds.width()) as f64,
+    );
+    if (target - start).abs() < 0.5 {
+        return;
+    }
+    let animations_enabled =
+        gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
+    if !animations_enabled {
+        adjustment.set_value(target);
+        return;
+    }
+    let started = std::time::Instant::now();
+    let last_value = Cell::new(start);
+    viewport.add_tick_callback(move |_, _| {
+        if animation.get() != serial {
+            return glib::ControlFlow::Break;
+        }
+        // A wheel, touchpad or scrollbar movement belongs to the user.
+        if (adjustment.value() - last_value.get()).abs() > 3.0 {
+            return glib::ControlFlow::Break;
+        }
+        let enabled =
+            gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
+        let t = if enabled {
+            (started.elapsed().as_secs_f64() / 0.14).min(1.0)
+        } else {
+            1.0
+        };
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let next = start + (target - start) * eased;
+        adjustment.set_value(next);
+        last_value.set(adjustment.value());
+        if t >= 1.0 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+fn connection_error(native: bool, error: &glib::Error) -> bool {
+    use gio::IOErrorEnum as Io;
+    let connectivity = [
+        Io::NotMounted,
+        Io::Closed,
+        Io::TimedOut,
+        Io::HostNotFound,
+        Io::HostUnreachable,
+        Io::NetworkUnreachable,
+        Io::ConnectionRefused,
+        Io::BrokenPipe,
+        Io::NotConnected,
+        Io::DbusError,
+    ];
+    connectivity.iter().any(|kind| error.matches(*kind)) || (!native && error.matches(Io::Failed))
+}
+
+fn folder_open_error(label: &gtk::Label, detail: &str) {
+    label.set_label("Cannot open folder");
+    label.set_tooltip_text(Some(detail));
+    let parent = label.root().and_downcast::<gtk::Window>();
+    gtk::AlertDialog::builder()
+        .message("Cannot open folder")
+        .detail(detail)
+        .build()
+        .show(parent.as_ref());
+}
+
+fn start_animation(
+    state: &Rc<RefCell<State>>,
+    picture: &gtk::Picture,
+    file: gio::File,
+    generation: u64,
+) {
+    let is_png = file.basename().is_some_and(|name| {
+        name.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    });
+    if is_png && !state.borrow().loader.is_animated_png(file.uri().as_str()) {
+        return;
+    }
+    let Some(playback) = animated::start(file) else {
+        return;
+    };
+    state.borrow_mut().animation = Some(playback);
+    let state = Rc::downgrade(state);
+    let picture = picture.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(20), move || {
+        let (Some(state), Some(picture)) = (state.upgrade(), picture.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        let mut state = state.borrow_mut();
+        if state.display_generation != generation {
+            return glib::ControlFlow::Break;
+        }
+        let Some(playback) = state.animation.as_ref() else {
+            return glib::ControlFlow::Break;
+        };
+        match playback.frames.try_recv() {
+            Ok(frame) => {
+                let image = frame.into_pixbuf();
+                picture.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(&image)));
+                state.animation_frame = Some(image);
+                glib::ControlFlow::Continue
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.animation.take();
+                glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+fn show(state: &Rc<RefCell<State>>, picture: &gtk::Picture, label: &gtk::Label) {
+    let (file, pending, loader, generation, cancel) = {
+        let mut state = state.borrow_mut();
+        let Some(file) = state.images.get(state.current).cloned() else {
+            return;
+        };
+        let uri = file.uri().to_string();
+        if state.displayed_uri.as_deref() != Some(&uri) {
+            state.zoom.set(1.0);
+            picture.set_size_request(-1, -1);
+            state.displayed_uri = Some(uri.clone());
+        }
+        if let Some(cancel) = state.display_cancel.take() {
+            cancel.cancel();
+        }
+        state.animation.take();
+        state.animation_frame.take();
+        let nearby = neighboring_images(&state);
+        retain_preloads(&mut state.preload_cancel, &nearby);
+        state.display_generation = state.display_generation.wrapping_add(1);
+        let generation = state.display_generation;
+        let pending = state.pending.get(&uri).and_then(|edit| edit.texture());
+        let cancel = gio::Cancellable::new();
+        state.display_cancel = Some(cancel.clone());
+        (file, pending, state.loader.clone(), generation, cancel)
+    };
+    update_current_tile(state);
+    let name = file
+        .basename()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    label.set_label(&name);
+    label.set_tooltip_text(None);
+    if let Some(texture) = pending {
+        picture.set_paintable(Some(&texture));
+        return;
+    }
+    let uri = file.uri().to_string();
+    if let Some(texture) = loader.cached_display(&uri) {
+        picture.set_paintable(Some(&texture));
+        preload_neighbors(state);
+        start_animation(state, picture, file, generation);
+        return;
+    }
+    if let Some(texture) = loader.cached_thumbnail(&uri) {
+        picture.set_paintable(Some(&texture));
+    } else {
+        picture.set_paintable(None::<&gtk::gdk::Paintable>);
+    }
+    label.set_label(&format!("{name} — Loading…"));
+    let state = state.clone();
+    let picture = picture.clone();
+    let label = label.clone();
+    let native = file.is_native();
+    let animation_file = file.clone();
+    loader.read_display(file, cancel, move |result| {
+        if state.borrow().display_generation != generation {
+            return;
+        }
+        match result {
+            Ok(texture) => {
+                picture.set_paintable(Some(&texture));
+                label.set_label(&name);
+                preload_neighbors(&state);
+                start_animation(&state, &picture, animation_file, generation);
+            }
+            Err(error) => {
+                picture.set_paintable(None::<&gtk::gdk::Paintable>);
+                label.set_label(&format!("Cannot open {name}: {error}"));
+                if connection_error(native, &error) {
+                    set_scan_error(&state, Some(&error.to_string()));
+                }
+            }
+        }
+    });
+}
+
+struct FolderEntry {
+    key: glib::FilenameCollationKey,
+    uri: String,
+    file: gio::File,
+    image: bool,
+}
+
+impl FolderEntry {
+    fn new(file: gio::File) -> Self {
+        let name = file.basename().unwrap_or_default();
+        let name = name.to_string_lossy();
+        Self {
+            key: glib::FilenameCollationKey::from(&name),
+            uri: file.uri().to_string(),
+            image: is_image(&name),
+            file,
+        }
+    }
+}
+
+fn insert_folder_batch(
+    entries: &mut Vec<FolderEntry>,
+    additions: Vec<gio::File>,
+) -> (Vec<(u32, String)>, Vec<(u32, String)>) {
+    let compare =
+        |a: &FolderEntry, b: &FolderEntry| a.key.cmp(&b.key).then_with(|| a.uri.cmp(&b.uri));
+    let mut additions: Vec<_> = additions.into_iter().map(FolderEntry::new).collect();
+    additions.sort_by(&compare);
+    additions.dedup_by(|a, b| compare(a, b).is_eq());
+
+    // Merge each sorted batch in one pass. Recounting all preceding images for
+    // every new entry makes a large mixed folder increasingly expensive.
+    let mut old = std::mem::take(entries).into_iter().peekable();
+    let mut new = additions.into_iter().peekable();
+    let mut merged = Vec::with_capacity(old.len() + new.len());
+    let mut image_count = 0u32;
+    let mut media_insertions = Vec::new();
+    let mut image_insertions = Vec::new();
+    loop {
+        match (old.peek(), new.peek()) {
+            (Some(existing), Some(addition)) if compare(existing, addition).is_le() => {
+                if compare(existing, addition).is_eq() {
+                    new.next();
+                }
+                let entry = old.next().unwrap();
+                image_count += u32::from(entry.image);
+                merged.push(entry);
+            }
+            (_, Some(_)) => {
+                let entry = new.next().unwrap();
+                media_insertions.push((merged.len() as u32, entry.uri.clone()));
+                if entry.image {
+                    image_insertions.push((image_count, entry.uri.clone()));
+                    image_count += 1;
+                }
+                merged.push(entry);
+            }
+            (Some(_), None) => {
+                let entry = old.next().unwrap();
+                image_count += u32::from(entry.image);
+                merged.push(entry);
+            }
+            (None, None) => break,
+        }
+    }
+    *entries = merged;
+    (media_insertions, image_insertions)
+}
+
+fn splice_insertions(model: &gtk::StringList, insertions: Vec<(u32, String)>) {
+    let mut insertions = insertions.into_iter().peekable();
+    while let Some((start, first)) = insertions.next() {
+        let mut values = vec![first];
+        while insertions
+            .peek()
+            .is_some_and(|(position, _)| *position == start + values.len() as u32)
+        {
+            values.push(insertions.next().unwrap().1);
+        }
+        let refs: Vec<_> = values.iter().map(String::as_str).collect();
+        model.splice(start, 0, &refs);
+    }
+}
+
+type Insertions = Vec<(u32, String)>;
+
+impl State {
+    fn merge_entries(
+        &mut self,
+        additions: Vec<gio::File>,
+    ) -> Option<(Insertions, Insertions, bool)> {
+        let current_uri = self.images.get(self.current).map(gio::File::uri);
+        let old_current = self.current;
+        let (media_insertions, image_insertions) =
+            insert_folder_batch(&mut self.folder_entries, additions);
+        if media_insertions.is_empty() {
+            return None;
+        }
+        self.images = self
+            .folder_entries
+            .iter()
+            .filter(|entry| entry.image)
+            .map(|entry| entry.file.clone())
+            .collect();
+        self.current = current_uri
+            .and_then(|uri| self.images.iter().position(|entry| entry.uri() == uri))
+            .unwrap_or(0);
+        Some((
+            media_insertions,
+            image_insertions,
+            old_current != self.current,
+        ))
+    }
+}
+
+fn merge_folder_files(state: &Rc<RefCell<State>>, additions: Vec<gio::File>) {
+    let (
+        media_insertions,
+        image_insertions,
+        image_model,
+        grid_model,
+        current_changed,
+        selected_ready,
+    ) = {
+        let mut state = state.borrow_mut();
+        let Some((media_insertions, image_insertions, current_changed)) =
+            state.merge_entries(additions)
+        else {
+            return;
+        };
+        (
+            media_insertions,
+            image_insertions,
+            state.image_model.clone(),
+            state.grid_model.clone(),
+            current_changed,
+            state.images.get(state.current).is_some_and(|file| {
+                let uri = file.uri();
+                state
+                    .pending
+                    .get(uri.as_str())
+                    .and_then(|edit| edit.texture())
+                    .is_some()
+                    || state.loader.has_cached_display(uri.as_str())
+            }),
+        )
+    };
+    if let Some(model) = image_model {
+        splice_insertions(&model, image_insertions);
+    }
+    if let Some(model) = grid_model {
+        splice_insertions(&model, media_insertions);
+    }
+    if current_changed {
+        update_current_tile(state);
+    }
+    if selected_ready {
+        preload_neighbors(state);
+    }
+}
+
+fn set_scan_error(state: &Rc<RefCell<State>>, error: Option<&str>) {
+    let state = state.borrow();
+    if let Some(button) = state
+        .retry_button
+        .as_ref()
+        .and_then(|button| button.upgrade())
+    {
+        button.set_visible(error.is_some());
+    }
+    if let Some(label) = state
+        .scan_message
+        .as_ref()
+        .and_then(|label| label.upgrade())
+    {
+        label.set_visible(error.is_some());
+        if let Some(error) = error {
+            label.set_label(&format!("Folder unavailable: {error}"));
+        }
+    }
+}
+
+fn open_file(
+    file: gio::File,
+    state: Rc<RefCell<State>>,
+    picture: gtk::Picture,
+    label: gtk::Label,
+    model: gtk::StringList,
+) {
+    open_location(file, false, state, picture, label, model);
+}
+
+fn open_location(
+    file: gio::File,
+    directory: bool,
+    state: Rc<RefCell<State>>,
+    picture: gtk::Picture,
+    label: gtk::Label,
+    model: gtk::StringList,
+) {
+    let folder = if directory {
+        Some(file.clone())
+    } else {
+        file.parent()
+    };
+    let generation = {
+        let mut s = state.borrow_mut();
+        if let Some(task) = s.folder_task.take() {
+            task.abort();
+        }
+        if directory {
+            s.animation.take();
+            s.animation_frame.take();
+            if let Some(cancel) = s.display_cancel.take() {
+                cancel.cancel();
+            }
+            for (_, cancel) in s.preload_cancel.drain() {
+                cancel.cancel();
+            }
+            s.display_generation = s.display_generation.wrapping_add(1);
+        }
+        s.images = if directory {
+            Vec::new()
+        } else {
+            vec![file.clone()]
+        };
+        s.selection_anchor = (!directory).then(|| file.uri().to_string());
+        s.folder_entries = if directory {
+            Vec::new()
+        } else {
+            vec![FolderEntry::new(file.clone())]
+        };
+        s.scan_folder = folder.clone();
+        s.current = 0;
+        s.displayed_uri = None;
+        s.folder_generation = s.folder_generation.wrapping_add(1);
+        s.folder_generation
+    };
+    set_scan_error(&state, None);
+    let initial_uri = file.uri();
+    let initial = if directory {
+        vec![]
+    } else {
+        vec![initial_uri.as_str()]
+    };
+    model.splice(0, model.n_items(), &initial);
+    if let Some(grid_model) = &state.borrow().grid_model {
+        grid_model.splice(0, grid_model.n_items(), &initial);
+    }
+    if !directory {
+        if let Some(selection) = &state.borrow().selection {
+            selection.select_item(0, true);
+        }
+        state.borrow().loader.forget_revision(&initial_uri);
+        picture.set_file(None::<&gio::File>);
+        show(&state, &picture, &label);
+    } else {
+        picture.set_paintable(None::<&gtk::gdk::Paintable>);
+    }
+    let Some(parent) = folder else { return };
+    let task_state = state.clone();
+    let task = glib::MainContext::default().spawn_local(async move {
+        let enumerator = match parent.enumerate_children_future(
+            "standard::name,standard::type,standard::size,time::modified,time::modified-usec,etag::value",
+            gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT,
+        ).await {
+            Ok(enumerator) => enumerator,
+            Err(error) => { if task_state.borrow().folder_generation == generation { set_scan_error(&task_state, Some(&error.to_string())); } return; }
+        };
+        loop {
+            let batch = match enumerator.next_files_future(128, glib::Priority::DEFAULT).await {
+                Ok(batch) => batch,
+                Err(error) => { if task_state.borrow().folder_generation == generation { set_scan_error(&task_state, Some(&error.to_string())); } break; }
+            };
+            if task_state.borrow().folder_generation != generation || batch.is_empty() { break; }
+            let loader = task_state.borrow().loader.clone();
+            let mut additions = Vec::new();
+            for info in batch {
+                if info.file_type() == gio::FileType::Regular && (is_image(&info.name().to_string_lossy()) || is_video(&info.name().to_string_lossy())) {
+                    let entry = enumerator.child(&info); loader.observe_metadata(&entry, &info); additions.push(entry);
+                }
+            }
+            if additions.is_empty() { continue; }
+            merge_folder_files(&task_state, additions);
+        }
+    });
+    state.borrow_mut().folder_task = Some(task);
+}
+
+type Relaunch = Rc<RefCell<Option<(PathBuf, Option<glib::GString>)>>>;
+
+fn build_status(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<State>>,
+    rebuilding: &Rc<Cell<bool>>,
+    relaunch: &Relaunch,
+) -> gtk::Box {
+    let status = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    status.set_margin_end(8);
+    status.set_halign(gtk::Align::End);
+    let version = gtk::Label::new(Some(&format!("v{}", update::VERSION)));
+    version.add_css_class("caption");
+    version.add_css_class("dim-label");
+    version.set_tooltip_text(Some("Running Flick version"));
+    status.append(&version);
+
+    if let Some(available) = update::Update::available() {
+        let button = gtk::Button::with_label(&format!("Rebuild v{}", available.version));
+        button.set_tooltip_text(Some("Build the newer local version and restart Flick"));
+        let window = window.downgrade();
+        let state = state.clone();
+        let rebuilding = rebuilding.clone();
+        let relaunch = relaunch.clone();
+        button.connect_clicked(move |button| {
+            if rebuilding.get() {
+                return;
+            }
+            let Some(available) = update::Update::available() else {
+                button.set_label("Build is current");
+                button.set_sensitive(false);
+                return;
+            };
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let Some(app) = window.application() else {
+                return;
+            };
+            if !state.borrow().pending.is_empty() || app.windows().len() > 1 {
+                gtk::AlertDialog::builder()
+                    .message("Finish editing before rebuilding")
+                    .detail("Apply or discard pending rotations and close other Flick windows, including annotation drafts, before restarting.")
+                    .build()
+                    .show(Some(&window));
+                return;
+            }
+            rebuilding.set(true);
+            button.set_sensitive(false);
+            window.set_sensitive(false);
+            let original_label = button.label();
+            button.set_label("Building…");
+            let button = button.clone();
+            let state = state.clone();
+            let rebuilding = rebuilding.clone();
+            let relaunch = relaunch.clone();
+            let hold = app.hold();
+            glib::MainContext::default().spawn_local(async move {
+                let result = gio::spawn_blocking(move || available.rebuild()).await;
+                rebuilding.set(false);
+                window.set_sensitive(true);
+                match result {
+                    Ok(Ok(executable)) => {
+                        if !state.borrow().pending.is_empty() || app.windows().len() > 1 {
+                            gtk::AlertDialog::builder()
+                                .message("Flick was rebuilt")
+                                .detail("Finish editing and restart Flick to use the new build.")
+                                .build()
+                                .show(Some(&window));
+                            button.set_label("Restart to update");
+                            button.set_sensitive(false);
+                            drop(hold);
+                            return;
+                        }
+                        let state = state.borrow();
+                        let uri = state.images.get(state.current).map(gio::File::uri);
+                        relaunch.replace(Some((executable, uri)));
+                        app.quit();
+                    }
+                    result => {
+                        let detail = match result {
+                            Ok(Err(error)) => error,
+                            _ => "The build task ended unexpectedly.".into(),
+                        };
+                        gtk::AlertDialog::builder()
+                            .message("Could not rebuild Flick")
+                            .detail(detail)
+                            .build()
+                            .show(Some(&window));
+                        button.set_label(original_label.as_deref().unwrap_or("Rebuild"));
+                        button.set_sensitive(true);
+                    }
+                }
+                drop(hold);
+            });
+        });
+        status.append(&button);
+    }
+    status
+}
+
+fn main() -> glib::ExitCode {
+    let app = gtk::Application::builder()
+        .application_id("io.github.flick.Viewer")
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    let relaunch = Relaunch::default();
+    let restart_request = relaunch.clone();
+    let rebuilding = Rc::new(Cell::new(false));
+    app.connect_open(move |app, files, _| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let css = gtk::CssProvider::new();
+            css.load_from_string(".flick-tile { border: 3px solid transparent; border-radius: 4px; outline: 2px solid transparent; outline-offset: -6px; } .flick-tile.flick-selected { border-color: #579bff; } .flick-tile.flick-current { outline-color: white; } .flick-video-badge { background-color: rgba(0,0,0,0.75); color: white; border-radius: 16px; padding: 6px; margin: 6px; }");
+            gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        let Some(file) = files.first() else { return };
+        let state = Rc::new(RefCell::new(State::default()));
+        let picture = gtk::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Contain);
+        picture.set_vexpand(true);
+        let label = gtk::Label::new(None);
+        let menu = gtk::Popover::new();
+        menu.set_parent(&picture);
+        let open_folder = gtk::Button::with_label("Open Folder");
+        let menu_items = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let annotate_menu = gtk::Button::with_label("Annotate Image");
+        menu_items.append(&annotate_menu);
+        menu_items.append(&open_folder);
+        menu.set_child(Some(&menu_items));
+        {
+            let state = state.clone();
+            let label = label.clone();
+            let menu = menu.clone();
+            open_folder.connect_clicked(move |_| {
+                menu.popdown();
+                let folder = state
+                    .borrow()
+                    .images
+                    .get(state.borrow().current)
+                    .and_then(gio::File::parent);
+                let Some(folder) = folder else {
+                    folder_open_error(&label, "The image has no containing folder.");
+                    return;
+                };
+                let label = label.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let result = folder
+                        .query_info_future(
+                            "standard::type",
+                            gio::FileQueryInfoFlags::NONE,
+                            glib::Priority::DEFAULT,
+                        )
+                        .await;
+                    if let Err(error) = result {
+                        folder_open_error(&label, &error.to_string());
+                        return;
+                    }
+                    gio::AppInfo::launch_default_for_uri_async(
+                        &folder.uri(),
+                        None::<&gio::AppLaunchContext>,
+                        None::<&gio::Cancellable>,
+                        move |result| {
+                            if let Err(error) = result {
+                                folder_open_error(&label, &error.to_string());
+                            }
+                        },
+                    );
+                });
+            });
+        }
+        let keyboard_menu = menu.clone();
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(3);
+        right_click.connect_pressed(move |_, _, x, y| {
+            menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            menu.popup();
+        });
+        picture.add_controller(right_click);
+        let model = gtk::StringList::new(&[]);
+        state.borrow_mut().image_model = Some(model.clone());
+        let settings = glib::KeyFile::new();
+        let _ = settings.load_from_file(
+            glib::user_config_dir().join("flick/settings.ini"),
+            glib::KeyFileFlags::NONE,
+        );
+        let initial_height = settings
+            .integer("Filmstrip", "height")
+            .unwrap_or(80)
+            .clamp(48, 144);
+        let initial_visible = settings.boolean("Filmstrip", "visible").unwrap_or(true);
+        let size = gtk::Adjustment::new(initial_height as f64, 48.0, 144.0, 8.0, 16.0, 0.0);
+        let selection = gtk::MultiSelection::new(Some(model.clone()));
+        state.borrow_mut().selection = Some(selection.clone());
+        let factory = gtk::SignalListItemFactory::new();
+        let rotation_items = state.borrow().tiles.clone();
+        let item_registry = rotation_items.clone();
+        let thumbnail_tasks: media::TileTasks = Rc::new(RefCell::new(HashMap::new()));
+        let thumbnails_visible = Rc::new(Cell::new(initial_visible));
+        let rotation_controller: Rc<RefCell<Option<std::rc::Weak<rotation_ui::RotationUi>>>> =
+            Rc::new(RefCell::new(None));
+        let controller_for_tiles = rotation_controller.clone();
+        let thumbnail_size = size.clone();
+        factory.connect_setup(move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            // Selection is managed by our pointer gestures so a context click
+            // cannot replace an existing batch before the menu opens.
+            item.set_selectable(false);
+            item.set_activatable(false);
+            item_registry.borrow_mut().push(item.downgrade());
+            let preview = gtk::Picture::new();
+            let height = thumbnail_size.value() as i32;
+            preview.set_size_request(height * 7 / 5, height);
+            preview.set_can_shrink(true);
+            preview.add_css_class("flick-tile");
+            let select_click = gtk::GestureClick::new();
+            select_click.set_button(1);
+            select_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak_item = item.downgrade();
+            let controller = controller_for_tiles.clone();
+            select_click.connect_pressed(move |gesture, _, _, _| {
+                let Some(ui) = controller.borrow().as_ref().and_then(std::rc::Weak::upgrade) else { return; };
+                let Some(item) = weak_item.upgrade() else { return; };
+                let position = item.position() as usize;
+                let (selection, uri, anchor) = {
+                    let state = ui.state.borrow();
+                    let (Some(selection), Some(file)) = (state.selection.clone(), state.images.get(position)) else { return; };
+                    let anchor = state.selection_anchor.as_ref().and_then(|uri| state.images.iter().position(|file| file.uri().as_str() == uri)).unwrap_or(state.current);
+                    (selection, file.uri().to_string(), anchor)
+                };
+                let modifiers = gesture.current_event_state();
+                let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+                let control = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+                if shift {
+                    let start = anchor.min(position);
+                    let end = anchor.max(position);
+                    selection.select_range(start as u32, (end - start + 1) as u32, !control);
+                } else if control {
+                    if selection.is_selected(position as u32) { selection.unselect_item(position as u32); }
+                    else { selection.select_item(position as u32, false); }
+                } else {
+                    selection.select_item(position as u32, true);
+                    { let mut state = ui.state.borrow_mut(); state.current = position; state.selection_anchor = Some(uri); }
+                    show(&ui.state, &ui.picture, &ui.label);
+                }
+                if let Some(strip) = ui.state.borrow().strip.as_ref().and_then(|strip| strip.upgrade()) { strip.grab_focus(); }
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            });
+            preview.add_controller(select_click);
+            item.connect_selected_notify(move |item| {
+                if let Some(preview) = item.child().and_downcast::<gtk::Picture>() {
+                    if item.is_selected() { preview.add_css_class("flick-selected"); }
+                    else { preview.remove_css_class("flick-selected"); }
+                }
+            });
+            let tile_click = gtk::GestureClick::new();
+            tile_click.set_button(3);
+            tile_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak_item = item.downgrade();
+            let weak_picture = preview.downgrade();
+            let controller = controller_for_tiles.clone();
+            tile_click.connect_pressed(move |gesture, _, x, y| {
+                let Some(ui) = controller
+                    .borrow()
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                else {
+                    return;
+                };
+                let (Some(item), Some(picture)) = (weak_item.upgrade(), weak_picture.upgrade())
+                else {
+                    return;
+                };
+                let position = item.position();
+                let files = {
+                    let state = ui.state.borrow();
+                    let Some(selection) = &state.selection else {
+                        return;
+                    };
+                    if !selection.is_selected(position) {
+                        selection.select_item(position, true);
+                    }
+                    rotation_ui::selected_files(&state)
+                };
+                if files.is_empty() { return; }
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                show_thumbnail_menu(&ui, &picture, (x as i32, y as i32), files);
+            });
+            preview.add_controller(tile_click);
+            let weak_preview = preview.downgrade();
+            thumbnail_size.connect_value_changed(move |size| {
+                if let Some(preview) = weak_preview.upgrade() {
+                    let height = size.value() as i32;
+                    preview.set_size_request(height * 7 / 5, height);
+                }
+            });
+            item.set_child(Some(&preview));
+        });
+        {
+            let state = state.clone();
+            let tasks = thumbnail_tasks.clone();
+            let visible = thumbnails_visible.clone();
+            factory.connect_bind(move |_, item| {
+                let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+                media::bind_thumbnail(item, &state, &tasks, visible.get());
+                if let Some(picture) = item.child().and_downcast::<gtk::Picture>() {
+                    if item.position() as usize == state.borrow().current { picture.add_css_class("flick-current"); }
+                    else { picture.remove_css_class("flick-current"); }
+                    if item.is_selected() { picture.add_css_class("flick-selected"); }
+                    else { picture.remove_css_class("flick-selected"); }
+                }
+            });
+        }
+        {
+            let tasks = thumbnail_tasks.clone();
+            factory.connect_unbind(move |_, item| {
+                let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+                if let Some(cancel) = tasks.borrow_mut().remove(&(item.as_ptr() as usize)) {
+                    cancel.cancel();
+                }
+                if let Some(picture) = item.child().and_downcast::<gtk::Picture>() {
+                    picture.set_paintable(None::<&gtk::gdk::Paintable>);
+                }
+            });
+        }
+        let selected_count = gtk::Label::new(None);
+        selected_count.add_css_class("caption");
+        selected_count.set_visible(false);
+        {
+            let selected_count = selected_count.clone();
+            selection.connect_selection_changed(move |selection, _, _| {
+                let count = selection.selection().size();
+                selected_count.set_visible(count > 1);
+                selected_count.set_label(&format!("{count} selected"));
+            });
+        }
+        let strip = gtk::ListView::new(Some(selection.clone()), Some(factory));
+        state.borrow_mut().strip = Some(strip.downgrade());
+        strip.set_orientation(gtk::Orientation::Horizontal);
+        strip.set_single_click_activate(true);
+        {
+            let state = state.clone();
+            let picture = picture.clone();
+            let label = label.clone();
+            strip.connect_activate(move |_, index| {
+                state.borrow_mut().current = index as usize;
+                show(&state, &picture, &label);
+            });
+        }
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .child(&strip)
+            .build();
+        state.borrow_mut().strip_viewport = Some(scroll.downgrade());
+        let strip_wheel =
+            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        strip_wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let scroll = scroll.clone();
+            let animation = state.borrow().strip_animation.clone();
+            strip_wheel.connect_scroll(move |controller, _, dy| {
+                if dy == 0.0
+                    || controller
+                        .current_event_state()
+                        .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    return glib::Propagation::Proceed;
+                }
+                animation.set(animation.get().wrapping_add(1));
+                let adjustment = scroll.hadjustment();
+                let step = adjustment.step_increment().max(40.0);
+                let max = (adjustment.upper() - adjustment.page_size()).max(adjustment.lower());
+                adjustment
+                    .set_value((adjustment.value() + dy * step).clamp(adjustment.lower(), max));
+                glib::Propagation::Stop
+            });
+        }
+        scroll.add_controller(strip_wheel);
+        let image_view = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .child(&picture)
+            .build();
+        let zoom = state.borrow().zoom.clone();
+        let fit = gtk::Button::with_label("Fit");
+        fit.set_tooltip_text(Some("Fit image to window (Ctrl+0)"));
+        {
+            let zoom = zoom.clone();
+            let picture = picture.clone();
+            fit.connect_clicked(move |_| {
+                zoom.set(1.0);
+                picture.set_size_request(-1, -1);
+            });
+        }
+        {
+            let zoom = zoom.clone();
+            picture.connect_file_notify(move |picture| {
+                zoom.set(1.0);
+                picture.set_size_request(-1, -1);
+            });
+        }
+        let initial_grid_size = settings.integer("Grid", "height").unwrap_or(144).clamp(96, 256);
+        let folder_grid = grid::FolderGrid::new(state.clone(), initial_grid_size);
+        state.borrow_mut().grid_model = Some(folder_grid.model.clone());
+        let video = video::VideoPlayer::new(&label);
+        let current_video: Rc<RefCell<Option<gio::File>>> = Rc::new(RefCell::new(None));
+        let media_stack = gtk::Stack::new();
+        media_stack.set_hexpand(true); media_stack.set_vexpand(true);
+        media_stack.add_named(&image_view, Some("image"));
+        media_stack.add_named(&folder_grid.widget, Some("grid"));
+        media_stack.add_named(&video.widget, Some("video"));
+        media_stack.set_visible_child_name("image");
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        toolbar.set_margin_start(8);
+        toolbar.set_margin_end(8);
+        toolbar.set_margin_top(8);
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        navigation.add_css_class("linked");
+        let editing = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        editing.add_css_class("linked");
+        let browse = gtk::Button::with_label("Browse");
+        browse.set_tooltip_text(Some("Show folder contents (Enter)"));
+        navigation.append(&browse);
+        navigation.append(&fit);
+        let retry = gtk::Button::with_label("Retry Folder"); retry.set_visible(false);
+        let scan_message = gtk::Label::new(None); scan_message.set_visible(false); scan_message.set_wrap(true);
+        state.borrow_mut().retry_button = Some(retry.downgrade());
+        state.borrow_mut().scan_message = Some(scan_message.downgrade());
+        let annotate = gtk::Button::with_label("Annotate");
+        editing.append(&annotate);
+        let rotate_left = gtk::Button::with_label("Rotate Left");
+        let rotate_right = gtk::Button::with_label("Rotate Right");
+        let rotate_half = gtk::Button::with_label("Rotate 180°");
+        let rotate_menu = gtk::MenuButton::builder().label("Rotate").build();
+        let rotate_popover = gtk::Popover::new();
+        let rotate_options = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for button in [&rotate_left, &rotate_right, &rotate_half] { rotate_options.append(button); }
+        rotate_popover.set_child(Some(&rotate_options));
+        rotate_menu.set_popover(Some(&rotate_popover));
+        editing.append(&rotate_menu);
+        let button_sizes = gtk::SizeGroup::new(gtk::SizeGroupMode::Both);
+        button_sizes.add_widget(&browse);
+        button_sizes.add_widget(&fit);
+        button_sizes.add_widget(&annotate);
+        button_sizes.add_widget(&rotate_menu);
+        toolbar.append(&navigation);
+        toolbar.append(&editing);
+        let apply_rotations = gtk::Button::with_label("Apply Rotations");
+        let discard_rotations = gtk::Button::with_label("Discard Rotations");
+        apply_rotations.set_visible(false);
+        discard_rotations.set_visible(false);
+        let rotation_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        rotation_row.set_margin_start(8);
+        rotation_row.append(&apply_rotations);
+        rotation_row.append(&discard_rotations);
+        apply_rotations.bind_property("visible", &rotation_row, "visible").sync_create().build();
+        let error_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        error_row.set_margin_start(8);
+        error_row.set_margin_end(8);
+        error_row.append(&scan_message);
+        error_row.append(&retry);
+        scan_message.bind_property("visible", &error_row, "visible").sync_create().build();
+        content.append(&toolbar);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&rotation_row);
+        content.append(&label);
+        content.append(&error_row);
+        content.append(&media_stack);
+        content.append(&scroll);
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Flick")
+            .default_width(1000)
+            .default_height(700)
+            .child(&content)
+            .build();
+        {
+            let state = state.clone(); let picture = picture.clone(); let label = label.clone(); let model = model.clone();
+            let window = window.downgrade();
+            retry.connect_clicked(move |button| {
+                let (file, folder, generation) = { let state = state.borrow(); (state.images.get(state.current).cloned(), state.scan_folder.clone(), state.folder_generation) };
+                let Some(folder) = folder else { return; };
+                let state = state.clone(); let picture = picture.clone(); let label = label.clone(); let model = model.clone();
+                let Some(window) = window.upgrade() else { return; };
+                let button = button.clone();
+                button.set_sensitive(false);
+                button.set_label("Reconnecting…");
+                glib::MainContext::default().spawn_local(async move {
+                    let result = if folder.is_native() { Ok(()) } else {
+                        let operation = gtk::MountOperation::new(Some(&window));
+                        folder.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&operation)).await
+                    };
+                    button.set_sensitive(true);
+                    button.set_label("Retry Folder");
+                    if state.borrow().folder_generation != generation { return; }
+                    match result {
+                        Ok(()) => {},
+                        Err(error) if error.matches(gio::IOErrorEnum::AlreadyMounted) => {},
+                        Err(error) => { set_scan_error(&state, Some(&error.to_string())); return; }
+                    }
+                    if let Some(file) = file { open_file(file, state, picture, label, model); }
+                    else { open_location(folder, true, state, picture, label, model); }
+                });
+            });
+        }
+        let set_image_actions: Rc<dyn Fn(bool)> = {
+            let buttons = [fit.clone(), annotate.clone()];
+            let rotate_menu = rotate_menu.clone();
+            let scroll = scroll.clone();
+            let visible = thumbnails_visible.clone();
+            let items = rotation_items.clone();
+            let tasks = thumbnail_tasks.clone();
+            let state = state.clone();
+            Rc::new(move |enabled| {
+                if !enabled { let mut state = state.borrow_mut(); state.animation.take(); state.animation_frame.take(); }
+                for button in &buttons { button.set_sensitive(enabled); }
+                rotate_menu.set_sensitive(enabled);
+                let showing = enabled && visible.get();
+                for item in items.borrow().iter().filter_map(|item| item.upgrade()) {
+                    media::bind_thumbnail(&item, &state, &tasks, showing);
+                }
+                scroll.set_visible(showing);
+            })
+        };
+        let open_selected: Rc<dyn Fn(gio::File)> = {
+            let grid = Rc::downgrade(&folder_grid);
+            let stack = media_stack.downgrade();
+            let video = video.clone(); let state = state.clone(); let picture = picture.clone(); let label = label.clone();
+            let current_video = current_video.clone(); let set_image_actions = set_image_actions.clone();
+            let browse = browse.downgrade();
+            Rc::new(move |file: gio::File| {
+                if let Some(browse) = browse.upgrade() { browse.set_label("Browse"); }
+                let (Some(grid), Some(stack)) = (grid.upgrade(), stack.upgrade()) else { return; };
+                grid.hide();
+                if is_video(&file.basename().unwrap_or_default().to_string_lossy()) {
+                    current_video.replace(Some(file.clone()));
+                    set_image_actions(false);
+                    stack.set_visible_child_name("video"); video.open(file);
+                } else {
+                    video.stop(); current_video.replace(None);
+                    let position = state.borrow().images.iter().position(|image| image.equal(&file));
+                    if let Some(position) = position { state.borrow_mut().current = position; }
+                    set_image_actions(true);
+                    stack.set_visible_child_name("image"); show(&state, &picture, &label);
+                }
+            })
+        };
+        let leave_grid: Rc<dyn Fn()> = {
+            let grid = Rc::downgrade(&folder_grid); let stack = media_stack.downgrade();
+            let state = state.clone(); let video = video.clone(); let label = label.clone(); let picture = picture.clone();
+            let current_video = current_video.clone(); let set_image_actions = set_image_actions.clone(); let browse = browse.downgrade();
+            Rc::new(move || {
+                let (Some(grid), Some(stack)) = (grid.upgrade(), stack.upgrade()) else { return; };
+                grid.hide();
+                if let Some(browse) = browse.upgrade() { browse.set_label("Browse"); }
+                if let Some(file) = current_video.borrow().clone() { stack.set_visible_child_name("video"); set_image_actions(false); video.open(file); }
+                else { stack.set_visible_child_name("image"); set_image_actions(true); show(&state, &picture, &label); }
+            })
+        };
+        {
+            let grid = Rc::downgrade(&folder_grid); let stack = media_stack.downgrade();
+            let state = state.clone(); let video = video.clone(); let label = label.clone();
+            let current_video = current_video.clone(); let set_image_actions = set_image_actions.clone();
+            let leave_grid = leave_grid.clone();
+            browse.connect_clicked(move |button| {
+                let (Some(grid), Some(stack)) = (grid.upgrade(), stack.upgrade()) else { return; };
+                if stack.visible_child_name().as_deref() == Some("grid") { leave_grid(); return; }
+                button.set_label("Back");
+                let uri = current_video.borrow().as_ref().map(|file| file.uri().to_string()).or_else(|| { let state = state.borrow(); state.images.get(state.current).map(|file| file.uri().to_string()) });
+                video.stop(); set_image_actions(false); label.set_label("Folder contents");
+                stack.set_visible_child_name("grid"); grid.show(uri.as_deref());
+            });
+        }
+        {
+            let grid = Rc::downgrade(&folder_grid); let open_selected = open_selected.clone();
+            folder_grid.view.connect_activate(move |_, index| {
+                if let Some(grid) = grid.upgrade() { if let Some(uri) = grid.model.string(index) { open_selected(gio::File::for_uri(&uri)); } }
+            });
+        }
+        let rotation_ui = Rc::new(rotation_ui::RotationUi {
+            state: state.clone(),
+            picture: picture.clone(),
+            label: label.clone(),
+            window: window.downgrade(),
+            apply: apply_rotations.clone(),
+            discard: discard_rotations.clone(),
+            items: rotation_items.clone(),
+            thumbnail_tasks: thumbnail_tasks.clone(),
+            thumbnails_visible: thumbnails_visible.clone(),
+            busy: Cell::new(false),
+        });
+        *rotation_controller.borrow_mut() = Some(Rc::downgrade(&rotation_ui));
+        for (button, delta) in [(&rotate_left, 3), (&rotate_right, 1), (&rotate_half, 2)] {
+            let ui = rotation_ui.clone();
+            let rotate_popover = rotate_popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(popover) = rotate_popover.upgrade() { popover.popdown(); }
+                let file = {
+                    let state = ui.state.borrow();
+                    state.images.get(state.current).cloned()
+                };
+                if let Some(file) = file {
+                    ui.rotate(vec![file], delta);
+                }
+            });
+            let context_button =
+                gtk::Button::with_label(button.label().as_deref().unwrap_or("Rotate"));
+            let source = button.clone();
+            let menu = keyboard_menu.clone();
+            context_button.connect_clicked(move |_| {
+                menu.popdown();
+                source.emit_clicked();
+            });
+            menu_items.append(&context_button);
+        }
+        {
+            let ui = rotation_ui.clone();
+            apply_rotations.connect_clicked(move |_| ui.apply());
+        }
+        {
+            let ui = rotation_ui.clone();
+            discard_rotations.connect_clicked(move |_| {
+                if !ui.busy.get() {
+                    ui.state.borrow_mut().pending.clear();
+                    ui.refresh();
+                }
+            });
+        }
+        {
+            let ui = rotation_ui.clone();
+            let video = video.clone();
+            let grid = folder_grid.clone();
+            window.connect_close_request(move |window| {
+                if ui.busy.get() {
+                    return glib::Propagation::Stop;
+                }
+                if ui.state.borrow().pending.is_empty() {
+                    video.stop();
+                    grid.hide();
+                    for (_, cancel) in ui.thumbnail_tasks.borrow_mut().drain() { cancel.cancel(); }
+                    let mut state = ui.state.borrow_mut();
+                    if let Some(task) = state.folder_task.take() { task.abort(); }
+                    if let Some(cancel) = state.display_cancel.take() { cancel.cancel(); }
+                    state.animation.take(); state.animation_frame.take();
+                    for (_, cancel) in state.preload_cancel.drain() { cancel.cancel(); }
+                    return glib::Propagation::Proceed;
+                }
+                let dialog = gtk::AlertDialog::builder()
+                    .message("Discard pending rotations?")
+                    .buttons(["Keep Editing", "Discard"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build();
+                let ui = ui.clone();
+                let window = window.clone();
+                dialog.choose(
+                    Some(&window.clone()),
+                    None::<&gio::Cancellable>,
+                    move |result| {
+                        if result == Ok(1) {
+                            ui.state.borrow_mut().pending.clear();
+                            window.close();
+                        }
+                    },
+                );
+                glib::Propagation::Stop
+            });
+        }
+        {
+            let state = state.clone();
+            let window = window.clone();
+            let picture = picture.clone();
+            let label = label.clone();
+            let model = model.clone();
+            annotate.connect_clicked(move |_| {
+                let file = {
+                    let s = state.borrow();
+                    s.images.get(s.current).cloned()
+                };
+                if let Some(file) = file {
+                    if state.borrow().pending.contains_key(file.uri().as_str()) {
+                        gtk::AlertDialog::builder()
+                            .message(
+                                "Apply or discard this image's pending rotation before annotating.",
+                            )
+                            .build()
+                            .show(Some(&window));
+                    } else {
+                        let state = state.clone();
+                        let picture = picture.clone();
+                        let label = label.clone();
+                        let model = model.clone();
+                        let displayed_frame = state.borrow().animation_frame.clone();
+                        editor::open(
+                            &window,
+                            &file,
+                            displayed_frame,
+                            Rc::new(move |saved| {
+                                open_file(
+                                    saved,
+                                    state.clone(),
+                                    picture.clone(),
+                                    label.clone(),
+                                    model.clone(),
+                                );
+                            }),
+                        );
+                    }
+                }
+            });
+        }
+        {
+            let annotate = annotate.clone();
+            let menu = keyboard_menu.clone();
+            annotate_menu.connect_clicked(move |_| {
+                menu.popdown();
+                annotate.emit_clicked();
+            });
+        }
+        let status = build_status(&window, &state, &rebuilding, &restart_request);
+        let toggle = gtk::ToggleButton::with_label("Thumbnails");
+        toggle.set_tooltip_text(Some("Show or hide thumbnails (Ctrl+T)"));
+        toggle.set_active(initial_visible);
+        scroll.set_visible(initial_visible);
+        let slider = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&size));
+        slider.set_size_request(120, -1);
+        slider.set_draw_value(false);
+        slider.set_tooltip_text(Some("Thumbnail size"));
+        slider.set_visible(initial_visible);
+        {
+            let scroll = scroll.clone();
+            let slider = slider.clone();
+            let size = size.clone();
+            let tasks = thumbnail_tasks.clone();
+            let items = rotation_items.clone();
+            let state = state.clone();
+            let visible = thumbnails_visible.clone();
+            let media_stack = media_stack.clone();
+            toggle.connect_toggled(move |button| {
+                visible.set(button.is_active());
+                let showing = button.is_active() && media_stack.visible_child_name().as_deref() == Some("image");
+                for item in items.borrow().iter().filter_map(|weak| weak.upgrade()) {
+                    media::bind_thumbnail(&item, &state, &tasks, showing);
+                }
+                scroll.set_visible(showing);
+                if showing {
+                    let state = state.clone();
+                    scroll.add_tick_callback(move |_, _| {
+                        update_current_tile(&state);
+                        glib::ControlFlow::Break
+                    });
+                }
+                slider.set_visible(button.is_active());
+                save_filmstrip_settings(button.is_active(), size.value() as i32);
+            });
+        }
+        {
+            let toggle = toggle.clone();
+            size.connect_value_changed(move |size| {
+                save_filmstrip_settings(toggle.is_active(), size.value() as i32);
+            });
+        }
+        status.prepend(&selected_count);
+        status.prepend(&slider);
+        status.prepend(&toggle);
+        content.append(&status);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let state = state.clone();
+            let picture = picture.clone();
+            let label = label.clone();
+            let toggle = toggle.clone();
+            let picture = picture.clone();
+            let menu = keyboard_menu.clone();
+            let rotate_popover = rotate_popover.clone();
+            let fit = fit.clone();
+            let strip = strip.clone();
+            let selection = selection.clone();
+            let window = window.downgrade();
+            let stack = media_stack.clone(); let grid = folder_grid.clone(); let video = video.clone();
+            let browse = browse.clone(); let open_selected = open_selected.clone(); let current_video = current_video.clone();
+            let set_image_actions = set_image_actions.clone();
+            let leave_grid = leave_grid.clone();
+            let rotation_ui = rotation_ui.clone();
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                if menu.is_mapped() || rotate_popover.is_mapped() || state.borrow().thumbnail_menu_open.get() { return glib::Propagation::Proceed; }
+                let mode = stack.visible_child_name();
+                if mode.as_deref() == Some("grid") {
+                    if key == gtk::gdk::Key::Escape {
+                        leave_grid();
+                        return glib::Propagation::Stop;
+                    }
+                    if key == gtk::gdk::Key::Return || key == gtk::gdk::Key::KP_Enter {
+                        if let Some(file) = grid.selected_file() { open_selected(file); }
+                        return glib::Propagation::Stop;
+                    }
+                    return glib::Propagation::Proceed;
+                }
+                if mode.as_deref() == Some("video") && key == gtk::gdk::Key::Escape {
+                    video.stop(); set_image_actions(false); label.set_label("Folder contents"); stack.set_visible_child_name("grid"); browse.set_label("Back");
+                    let uri = current_video.borrow().as_ref().map(|file| file.uri().to_string()); grid.show(uri.as_deref());
+                    return glib::Propagation::Stop;
+                }
+                if key == gtk::gdk::Key::Return || key == gtk::gdk::Key::KP_Enter {
+                    let button_focused = window.upgrade().and_then(|window| gtk::prelude::GtkWindowExt::focus(&window)).is_some_and(|focus| focus.is::<gtk::Button>() || focus.is::<gtk::MenuButton>() || focus.is::<gtk::Editable>());
+                    if button_focused { return glib::Propagation::Proceed; }
+                    browse.emit_clicked(); return glib::Propagation::Stop;
+                }
+                if mode.as_deref() == Some("video") { return glib::Propagation::Proceed; }
+                let strip_focused = window.upgrade().and_then(|window| gtk::prelude::GtkWindowExt::focus(&window)).is_some_and(|focus| focus == *strip.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&strip));
+                if strip_focused && key == gtk::gdk::Key::a && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                    selection.select_all();
+                    return glib::Propagation::Stop;
+                }
+                if strip_focused && key == gtk::gdk::Key::Escape {
+                    selection.unselect_all();
+                    return glib::Propagation::Stop;
+                }
+                if key == gtk::gdk::Key::_0
+                    && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    fit.emit_clicked();
+                    return glib::Propagation::Stop;
+                }
+                if key == gtk::gdk::Key::F10
+                    && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+                {
+                    if strip_focused {
+                        let mut files = rotation_ui::selected_files(&state.borrow());
+                        if files.is_empty() {
+                            let current = state.borrow().current;
+                            if state.borrow().images.get(current).is_some() {
+                                selection.select_item(current as u32, true);
+                                files = rotation_ui::selected_files(&state.borrow());
+                            }
+                        }
+                        show_thumbnail_menu(&rotation_ui, &strip, (strip.width() / 2, strip.height() / 2), files);
+                    } else {
+                        menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
+                            picture.width() / 2,
+                            picture.height() / 2,
+                            1,
+                            1,
+                        )));
+                        menu.popup();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if key == gtk::gdk::Key::t
+                    && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    toggle.set_active(!toggle.is_active());
+                    return glib::Propagation::Stop;
+                }
+                let direction = match key {
+                    gtk::gdk::Key::Left => -1,
+                    gtk::gdk::Key::Right => 1,
+                    _ => return glib::Propagation::Proceed,
+                };
+                navigate(&state, &picture, &label, direction);
+                glib::Propagation::Stop
+            });
+        }
+        window.add_controller(keys);
+        let pointer = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let pointer = pointer.clone();
+            motion.connect_motion(move |_, x, y| pointer.set((x, y)));
+        }
+        picture.add_controller(motion);
+        let pan_start = Rc::new(Cell::new(None::<(f64, f64)>));
+        let pan = gtk::GestureDrag::new();
+        pan.set_button(1);
+        {
+            let zoom = zoom.clone();
+            let image_view = image_view.clone();
+            let pan_start = pan_start.clone();
+            let picture = picture.clone();
+            pan.connect_drag_begin(move |gesture, _, _| {
+                if zoom.get() <= 1.0 {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                pan_start.set(Some((
+                    image_view.hadjustment().value(),
+                    image_view.vadjustment().value(),
+                )));
+                picture.set_cursor_from_name(Some("grabbing"));
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            });
+        }
+        {
+            let image_view = image_view.clone();
+            let pan_start = pan_start.clone();
+            pan.connect_drag_update(move |_, dx, dy| {
+                if let Some((x, y)) = pan_start.get() {
+                    image_view.hadjustment().set_value(x - dx);
+                    image_view.vadjustment().set_value(y - dy);
+                }
+            });
+        }
+        {
+            let pan_start = pan_start.clone();
+            let picture = picture.clone();
+            pan.connect_drag_end(move |_, _, _| {
+                pan_start.set(None);
+                picture.set_cursor_from_name(None);
+            });
+        }
+        picture.add_controller(pan);
+        let zoom_serial = Rc::new(Cell::new(0_u64));
+        let image_scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
+        {
+            let state = state.clone();
+            let picture = picture.clone();
+            let label = label.clone();
+            let zoom = zoom.clone();
+            let image_view = image_view.clone();
+            let pointer = pointer.clone();
+            let zoom_serial = zoom_serial.clone();
+            image_scroll.connect_scroll(move |controller, _, dy| {
+                if dy != 0.0
+                    && controller
+                        .current_event_state()
+                        .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    let Some(paintable) = picture.paintable() else {
+                        return glib::Propagation::Stop;
+                    };
+                    let width = paintable.intrinsic_width();
+                    let height = paintable.intrinsic_height();
+                    if width <= 0 || height <= 0 {
+                        return glib::Propagation::Stop;
+                    }
+                    let old = zoom.get();
+                    let next = (old * if dy < 0.0 { 1.2 } else { 1.0 / 1.2 }).clamp(1.0, 16.0);
+                    if (old - next).abs() < f64::EPSILON {
+                        return glib::Propagation::Stop;
+                    }
+                    let (pointer_x, pointer_y) = pointer.get();
+                    let anchor = viewport::Transform::new(
+                        (picture.width() as f64, picture.height() as f64),
+                        (width as f64, height as f64),
+                        1.0,
+                        (0.0, 0.0),
+                    )
+                    .image_point((pointer_x, pointer_y));
+                    let viewport_position = (
+                        pointer_x - image_view.hadjustment().value(),
+                        pointer_y - image_view.vadjustment().value(),
+                    );
+                    zoom.set(next);
+                    if next <= 1.0 {
+                        picture.set_size_request(-1, -1);
+                    } else {
+                        let scale = (image_view.width() as f64 / width as f64)
+                            .min(image_view.height() as f64 / height as f64);
+                        picture.set_size_request(
+                            (width as f64 * scale * next) as i32,
+                            (height as f64 * scale * next) as i32,
+                        );
+                    }
+                    let serial = zoom_serial.get().wrapping_add(1);
+                    zoom_serial.set(serial);
+                    let image_view = image_view.clone();
+                    let zoom_serial = zoom_serial.clone();
+                    let frames = Cell::new(0);
+                    picture.add_tick_callback(move |picture, _| {
+                        if zoom_serial.get() != serial
+                            || picture.paintable().as_ref() != Some(&paintable)
+                        {
+                            return glib::ControlFlow::Break;
+                        }
+                        if frames.get() == 0 {
+                            frames.set(1);
+                            return glib::ControlFlow::Continue;
+                        }
+                        {
+                            let transform = viewport::Transform::new(
+                                (picture.width() as f64, picture.height() as f64),
+                                (width as f64, height as f64),
+                                1.0,
+                                (0.0, 0.0),
+                            );
+                            let new_position = transform.widget_point(anchor);
+                            image_view
+                                .hadjustment()
+                                .set_value(new_position.0 - viewport_position.0);
+                            image_view
+                                .vadjustment()
+                                .set_value(new_position.1 - viewport_position.1);
+                        }
+                        glib::ControlFlow::Break
+                    });
+                    return glib::Propagation::Stop;
+                }
+                if dy == 0.0
+                    || controller
+                        .current_event_state()
+                        .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    return glib::Propagation::Proceed;
+                }
+                navigate(&state, &picture, &label, if dy > 0.0 { 1 } else { -1 });
+                glib::Propagation::Stop
+            });
+        }
+        picture.add_controller(image_scroll);
+        // Start loading immediately, and detect directories without blocking the UI.
+        open_file(file.clone(), state.clone(), picture.clone(), label.clone(), model.clone());
+        let file = file.clone();
+        let browse = browse.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if file.query_info_future("standard::type", gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT).await
+                .is_ok_and(|info| info.file_type() == gio::FileType::Directory) {
+                browse.emit_clicked();
+                open_location(file, true, state, picture, label, model);
+            }
+        });
+        window.present();
+    });
+    app.connect_activate(|app| {
+        let dialog = gtk::FileDialog::new();
+        let hold = app.hold();
+        let app = app.clone();
+        dialog.open(
+            None::<&gtk::Window>,
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Ok(file) = result {
+                    app.open(&[file], "");
+                }
+                drop(hold);
+            },
+        );
+    });
+    let exit = app.run();
+    if let Some((executable, uri)) = relaunch.take() {
+        let mut command = Command::new(executable);
+        if let Some(uri) = uri {
+            command.arg(uri);
+        }
+        if let Err(error) = command.spawn() {
+            eprintln!("Could not restart Flick: {error}");
+            return glib::ExitCode::FAILURE;
+        }
+    }
+    exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_insert_in_natural_order_without_duplicates() {
+        let mut entries = vec![FolderEntry::new(gio::File::for_path(
+            "/tmp/flick-test/10.png",
+        ))];
+        let (media, images) = insert_folder_batch(
+            &mut entries,
+            vec![
+                gio::File::for_path("/tmp/flick-test/2.png"),
+                gio::File::for_path("/tmp/flick-test/1.png"),
+                gio::File::for_path("/tmp/flick-test/3.mp4"),
+                gio::File::for_path("/tmp/flick-test/10.png"),
+            ],
+        );
+        let names: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .file
+                    .basename()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["1.png", "2.png", "3.mp4", "10.png"]);
+        assert_eq!(
+            media.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            images.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[test]
+    fn a_copy_added_during_discovery_is_not_duplicated_or_mis_select_current() {
+        let original = gio::File::for_path("/tmp/flick-shared/5.png");
+        let copy = gio::File::for_path("/tmp/flick-shared/3-rotated.png");
+        let mut state = State::default();
+        state.images.push(original.clone());
+        state
+            .folder_entries
+            .push(FolderEntry::new(original.clone()));
+        state.merge_entries(vec![copy.clone()]).unwrap();
+        let scan = vec![
+            gio::File::for_path("/tmp/flick-shared/1.png"),
+            copy.clone(),
+            original.clone(),
+            gio::File::for_path("/tmp/flick-shared/10.mp4"),
+        ];
+        let (media, images, changed) = state.merge_entries(scan).unwrap();
+        assert!(changed);
+        assert_eq!(media.len(), 2);
+        assert_eq!(images.len(), 1);
+        assert_eq!(state.folder_entries.len(), 4);
+        assert_eq!(state.images.len(), 3);
+        assert!(state.images[state.current].equal(&original));
+        assert_eq!(
+            state.images.iter().filter(|file| file.equal(&copy)).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn large_mixed_folder_batches_preserve_order_and_model_positions() {
+        let mut entries = Vec::new();
+        let mut media_model: Vec<String> = Vec::new();
+        let mut image_model: Vec<String> = Vec::new();
+        let files: Vec<_> = (0..10_000)
+            .map(|i| {
+                let n = (i * 7919) % 10_000;
+                let ext = if n % 7 == 0 { "mp4" } else { "png" };
+                gio::File::for_path(format!("/tmp/flick-merge-test/{n}.{ext}"))
+            })
+            .collect();
+        for batch in files.chunks(128) {
+            let mut additions = batch.to_vec();
+            additions.push(batch[0].clone());
+            if !entries.is_empty() {
+                additions.push(files[0].clone());
+            }
+            let (media, images) = insert_folder_batch(&mut entries, additions);
+            for (position, uri) in media {
+                media_model.insert(position as usize, uri);
+            }
+            for (position, uri) in images {
+                image_model.insert(position as usize, uri);
+            }
+            assert_eq!(
+                media_model,
+                entries
+                    .iter()
+                    .map(|entry| entry.uri.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                image_model,
+                entries
+                    .iter()
+                    .filter(|entry| entry.image)
+                    .map(|entry| entry.uri.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(entries.len(), 10_000);
+        assert!(entries.windows(2).all(|pair| pair[0]
+            .key
+            .cmp(&pair[1].key)
+            .then_with(|| pair[0].uri.cmp(&pair[1].uri))
+            .is_lt()));
+    }
+
+    #[test]
+    fn network_errors_offer_retry_without_treating_corrupt_local_images_as_disconnects() {
+        let disconnected = glib::Error::new(gio::IOErrorEnum::NotConnected, "disconnected");
+        let remote_failure = glib::Error::new(gio::IOErrorEnum::Failed, "backend unavailable");
+        let corrupt = glib::Error::new(gio::IOErrorEnum::InvalidData, "bad image");
+        let cancelled = glib::Error::new(gio::IOErrorEnum::Cancelled, "cancelled");
+        assert!(connection_error(true, &disconnected));
+        assert!(connection_error(false, &remote_failure));
+        assert!(!connection_error(true, &remote_failure));
+        assert!(!connection_error(false, &corrupt));
+        assert!(!connection_error(false, &cancelled));
+    }
+
+    #[test]
+    fn thumbnail_scroll_target_only_moves_enough_to_reveal_the_tile() {
+        assert_eq!(
+            visible_scroll_target(50.0, 0.0, 1000.0, 200.0, 10.0, 90.0),
+            50.0
+        );
+        assert_eq!(
+            visible_scroll_target(50.0, 0.0, 1000.0, 200.0, -20.0, 60.0),
+            22.0
+        );
+        assert_eq!(
+            visible_scroll_target(50.0, 0.0, 1000.0, 200.0, 140.0, 220.0),
+            78.0
+        );
+        assert_eq!(
+            visible_scroll_target(790.0, 0.0, 1000.0, 200.0, 190.0, 270.0),
+            800.0
+        );
+    }
+
+    #[test]
+    fn navigation_retains_overlapping_preloads_and_cancels_obsolete_ones() {
+        let keep = gio::File::for_path("/tmp/flick-neighbor-keep.png");
+        let obsolete = gio::File::for_path("/tmp/flick-neighbor-obsolete.png");
+        let keep_cancel = gio::Cancellable::new();
+        let obsolete_cancel = gio::Cancellable::new();
+        let already_cancelled = gio::Cancellable::new();
+        already_cancelled.cancel();
+        let mut preloads = HashMap::from([
+            (keep.uri().to_string(), keep_cancel.clone()),
+            (obsolete.uri().to_string(), obsolete_cancel.clone()),
+            (
+                "file:///tmp/flick-neighbor-cancelled.png".into(),
+                already_cancelled,
+            ),
+        ]);
+        let cancelled_file = gio::File::for_path("/tmp/flick-neighbor-cancelled.png");
+        retain_preloads(&mut preloads, &[keep.clone(), cancelled_file]);
+        assert!(!keep_cancel.is_cancelled());
+        assert!(obsolete_cancel.is_cancelled());
+        assert_eq!(preloads.len(), 1);
+        assert!(preloads.contains_key(keep.uri().as_str()));
+    }
+
+    #[test]
+    fn discovery_schedules_neighbors_only_after_selected_image_is_ready() {
+        let _lock = TEST_MAIN_CONTEXT_LOCK.lock().unwrap();
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().expect("main context available");
+        let first = gio::File::for_path("/tmp/flick-discovery-1.png");
+        let second = gio::File::for_path("/tmp/flick-discovery-2.png");
+        let third = gio::File::for_path("/tmp/flick-discovery-3.png");
+        let state = Rc::new(RefCell::new(State::default()));
+        {
+            let mut state = state.borrow_mut();
+            state.images.push(first.clone());
+            state.folder_entries.push(FolderEntry::new(first.clone()));
+        }
+        merge_folder_files(&state, vec![second.clone()]);
+        assert!(state.borrow().preload_cancel.is_empty());
+        state.borrow().loader.seed_display_for_test(&first);
+        merge_folder_files(&state, vec![third.clone()]);
+        let state = state.borrow();
+        assert!(state.preload_cancel.contains_key(second.uri().as_str()));
+        assert!(state.preload_cancel.contains_key(third.uri().as_str()));
+        for cancel in state.preload_cancel.values() {
+            cancel.cancel();
+        }
+    }
+
+    #[test]
+    fn navigation_stops_at_both_ends() {
+        let mut state = State {
+            images: ["1.png", "2.png", "10.png"]
+                .into_iter()
+                .map(gio::File::for_path)
+                .collect(),
+            current: 0,
+            selection: None,
+            selection_anchor: None,
+            thumbnail_menu_open: Rc::new(Cell::new(false)),
+            pending: HashMap::new(),
+            folder_generation: 0,
+            loader: Rc::new(media::Loader::default()),
+            display_cancel: None,
+            display_generation: 0,
+            displayed_uri: None,
+            animation: None,
+            animation_frame: None,
+            zoom: Rc::new(Cell::new(1.0)),
+            preload_cancel: HashMap::new(),
+            direction: 1,
+            strip: None,
+            strip_viewport: None,
+            strip_animation: Rc::new(Cell::new(0)),
+            tiles: Rc::new(RefCell::new(Vec::new())),
+            folder_entries: Vec::new(),
+            image_model: None,
+            grid_model: None,
+            folder_task: None,
+            scan_folder: None,
+            retry_button: None,
+            scan_message: None,
+        };
+        assert!(!state.step(-1));
+        assert!(state.step(1));
+        assert!(state.step(1));
+        assert!(!state.step(1));
+        assert_eq!(state.current, 2);
+        assert!(state.step(-1));
+        assert!(state.step(-1));
+        assert!(!state.step(-1));
+        assert_eq!(state.current, 0);
+    }
+}
