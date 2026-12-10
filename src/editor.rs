@@ -1031,7 +1031,7 @@ mod tests {
             },
         };
         let jpeg = render_format(&image, &[mark], ExportFormat::Jpeg).unwrap();
-        let mut convert = Command::new("convert")
+        let mut convert = Command::new(if cfg!(windows) { "magick" } else { "convert" })
             .args(["jpeg:-", "-depth", "8", "rgb:-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

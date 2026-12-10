@@ -1,10 +1,11 @@
 //! Bounded, private thumbnail storage. Files are keyed by URI and source revision.
 use gtk::{gdk_pixbuf, glib};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -12,6 +13,18 @@ use std::{
     },
     time::SystemTime,
 };
+
+fn private_record(info: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        info.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(windows)]
+    {
+        let _ = info;
+        true
+    }
+}
 
 const MAGIC: &[u8; 8] = b"FLICKT01";
 const HEADER: usize = 12;
@@ -146,6 +159,7 @@ impl DiskCache {
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
+        #[cfg(unix)]
         fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -161,7 +175,7 @@ impl DiskCache {
                 Ok(info) if info.is_file() => info,
                 _ => continue,
             };
-            if info.len() > MAX_RECORD as u64 || info.permissions().mode() & 0o077 != 0 {
+            if info.len() > MAX_RECORD as u64 || !private_record(&info) {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
@@ -206,7 +220,7 @@ impl DiskCache {
         let path = self.root.join(key);
         let file = OpenOptions::new().read(true).open(&path).ok()?;
         let info = file.metadata().ok()?;
-        if info.len() > MAX_RECORD as u64 || info.permissions().mode() & 0o077 != 0 {
+        if info.len() > MAX_RECORD as u64 || !private_record(&info) {
             return None;
         }
         let mut bytes = Vec::with_capacity(info.len() as usize);
@@ -266,12 +280,13 @@ impl DiskCache {
         );
         let temp = self.root.join(temp_name);
         let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&temp)?;
             file.write_all(&bytes)?;
+            drop(file);
             fs::rename(&temp, self.root.join(key))?;
             Ok(())
         })();
@@ -331,10 +346,12 @@ mod tests {
         assert!(cache.read(&second).is_none());
         assert!(cache.read(&first).is_some());
         assert!(cache.read(&third).is_some());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&root).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(root.join(&first))
                 .unwrap()

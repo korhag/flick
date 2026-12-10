@@ -112,12 +112,13 @@ dependencies = [
 
 [[package]]
 name = "flick"
-version = "0.1.44"
+version = "0.1.46"
 dependencies = [
  "cairo-rs",
  "gtk4",
  "jpeg-encoder",
  "png",
+ "windows-sys",
 ]
 
 [[package]]

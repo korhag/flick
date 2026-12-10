@@ -498,6 +498,11 @@ mod tests {
     #[test]
     fn jpeg_turn_matches_displayed_orientation_for_all_exif_values() {
         fn run(program: &str, args: &[&str], input: &[u8]) -> Vec<u8> {
+            let program = if cfg!(windows) && program == "convert" {
+                "magick"
+            } else {
+                program
+            };
             let mut process = Command::new(program)
                 .args(args)
                 .stdin(Stdio::piped())

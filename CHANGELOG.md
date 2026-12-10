@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.46] - 2026-12-10
+
+### Added
+
+- Start Flick in dark mode and switch between light and dark from the View menu.
+- View images fullscreen with F11 and return to the window with Escape.
+- Play a slideshow in a window or fullscreen with adjustable timing, ordered or shuffled playback, and looping.
+- Update the installed Windows app from a newer release build in the project folder. The footer shows the running and available versions.
+
+### Fixed
+
+- Keep the selected thumbnail in sync when browsing images with the mouse wheel, arrow keys, or slideshow.
+
+## [0.1.45] - 2026-12-10
+
+### Added
+
+- Run Flick on Windows and register it as an image viewer.
+
 ## [0.1.44] - 2026-11-16
 
 ### Changed
