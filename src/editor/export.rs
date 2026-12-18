@@ -387,6 +387,7 @@ mod tests {
             color: (0., 0., 1., 1.),
             width: 3.,
             text_size: 12.,
+            ..Style::default()
         };
         let piece = |source, target, repair| Mark {
             style: style.clone(),
@@ -441,6 +442,41 @@ mod tests {
     }
 
     #[test]
+    fn translucent_and_borderless_shapes_match_clipboard_and_png_pixels() {
+        let image = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 80, 40).unwrap();
+        image.fill(0);
+        let mut style = Style {
+            color: (1., 0., 0., 1.),
+            ..Style::default()
+        };
+        style.set_custom_color((0., 0., 1., 1.));
+        style.set_opacity(0.5);
+        let rect = Mark {
+            geometry: Geometry::Rectangle(Point { x: 6., y: 6. }, Point { x: 34., y: 34. }),
+            style: style.clone(),
+        };
+        style.set_outline(false);
+        let ellipse = Mark {
+            geometry: Geometry::Ellipse(Point { x: 46., y: 6. }, Point { x: 74., y: 34. }),
+            style,
+        };
+        let marks = [rect, ellipse];
+        let clipboard = ClipboardImage::render(ImageSnapshot::capture(&image), &marks).unwrap();
+        let png = render(&image, &marks).unwrap();
+        let mut decoded = cairo::ImageSurface::create_from_png(&mut png.as_slice()).unwrap();
+        assert_eq!(&*decoded.data().unwrap(), clipboard.bytes.as_ref());
+        let pixel = |x: usize, y: usize| {
+            let i = y * clipboard.stride + x * 4;
+            u32::from_ne_bytes(clipboard.bytes[i..i + 4].try_into().unwrap())
+        };
+        assert_eq!(pixel(6, 20), 0xffff0000);
+        assert_eq!(pixel(20, 20), 0x80000080);
+        assert_eq!(pixel(60, 20), 0x80000080);
+        assert_eq!(pixel(45, 20), 0);
+        assert_eq!(pixel(46, 6), 0);
+    }
+
+    #[test]
     fn numbered_copies_preserve_the_source_and_existing_names() {
         let folder =
             std::env::temp_dir().join(format!("flick-copies-{}", glib::uuid_string_random()));
@@ -471,6 +507,7 @@ mod tests {
                 color: (1.0, 0.0, 0.0, 1.0),
                 width: 4.0,
                 text_size: 12.0,
+                ..Style::default()
             },
         };
         let expected = render(&image, std::slice::from_ref(&mark)).unwrap();
@@ -494,6 +531,7 @@ mod tests {
                 color: (1.0, 0.0, 0.0, 1.0),
                 width: 6.0,
                 text_size: 12.0,
+                ..Style::default()
             },
         };
         let jpeg = render_format(&image, &[mark], ExportFormat::Jpeg).unwrap();
@@ -528,6 +566,7 @@ mod tests {
                 color: (1.0, 0.0, 0.0, 1.0),
                 width: 4.0,
                 text_size: 12.0,
+                ..Style::default()
             },
         };
         let bytes = render(&image, &[mark]).unwrap();

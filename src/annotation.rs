@@ -8,11 +8,103 @@ pub struct Point {
     pub y: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fill {
+    None,
+    Match,
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Style {
-    pub color: (f64, f64, f64, f64),
+    pub color: Rgba,
     pub width: f64,
     pub text_size: f64,
+    pub outline: bool,
+    pub fill: Fill,
+    pub fill_color: Option<(f64, f64, f64)>,
+    pub opacity: f64,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            color: (1., 0.15, 0.12, 1.),
+            width: 4.,
+            text_size: 28.,
+            outline: true,
+            fill: Fill::None,
+            fill_color: None,
+            opacity: 1.,
+        }
+    }
+}
+
+impl Style {
+    pub fn custom_color(&self) -> (f64, f64, f64) {
+        let (r, g, b, _) = self.color;
+        self.fill_color.unwrap_or((r, g, b))
+    }
+
+    pub fn interior(&self) -> Option<Rgba> {
+        let (r, g, b) = match self.fill {
+            Fill::None => return None,
+            Fill::Match => (self.color.0, self.color.1, self.color.2),
+            Fill::Custom => self.custom_color(),
+        };
+        (self.opacity > 0.).then_some((r, g, b, self.opacity))
+    }
+
+    pub fn set_outline(&mut self, visible: bool) {
+        self.outline = visible;
+        if !visible {
+            if self.fill == Fill::None {
+                self.fill = Fill::Match;
+            }
+            if self.opacity == 0. {
+                self.opacity = 1.;
+            }
+        }
+    }
+
+    pub fn set_fill(&mut self, fill: Fill) {
+        self.fill = fill;
+        if fill == Fill::Custom {
+            self.fill_color = Some(self.custom_color());
+        }
+        if fill == Fill::None {
+            self.outline = true;
+        } else if self.opacity == 0. {
+            self.opacity = 1.;
+        }
+    }
+
+    pub fn set_custom_color(&mut self, (r, g, b, _): Rgba) {
+        self.fill_color = Some((r, g, b));
+        self.set_fill(Fill::Custom);
+    }
+
+    pub fn set_opacity(&mut self, opacity: f64) {
+        self.opacity = opacity.clamp(0., 1.);
+        if self.opacity == 0. {
+            self.outline = true;
+        }
+    }
+
+    fn paint_shape(&self, cr: &Context) -> Result<(), cairo::Error> {
+        if let Some((r, g, b, alpha)) = self.interior() {
+            cr.save()?;
+            cr.set_source_rgba(r, g, b, alpha);
+            cr.fill_preserve()?;
+            cr.restore()?;
+        }
+        if self.outline {
+            cr.stroke()?;
+        } else {
+            cr.new_path();
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +132,48 @@ pub struct Rect {
     pub h: i32,
 }
 
+// Corners clockwise from top left, then the middle of each edge in the same order.
+fn box_handles(a: Point, b: Point) -> [Point; 8] {
+    let (l, r) = (a.x.min(b.x), a.x.max(b.x));
+    let (t, b) = (a.y.min(b.y), a.y.max(b.y));
+    let (x, y) = ((l + r) / 2., (t + b) / 2.);
+    [
+        Point { x: l, y: t },
+        Point { x: r, y: t },
+        Point { x: r, y: b },
+        Point { x: l, y: b },
+        Point { x, y: t },
+        Point { x: r, y },
+        Point { x, y: b },
+        Point { x: l, y },
+    ]
+}
+
+fn resize_box(mut a: Point, mut b: Point, index: usize, p: Point) -> (Point, Point) {
+    // Keep the original orientation, including shapes drawn bottom to top or right to left.
+    let (left, right) = if a.x <= b.x {
+        (&mut a.x, &mut b.x)
+    } else {
+        (&mut b.x, &mut a.x)
+    };
+    let (top, bottom) = if a.y <= b.y {
+        (&mut a.y, &mut b.y)
+    } else {
+        (&mut b.y, &mut a.y)
+    };
+    match index {
+        0 | 3 | 7 => *left = p.x,
+        1 | 2 | 5 => *right = p.x,
+        _ => {}
+    }
+    match index {
+        0 | 1 | 4 => *top = p.y,
+        2 | 3 | 6 => *bottom = p.y,
+        _ => {}
+    }
+    (a, b)
+}
+
 impl Rect {
     pub fn between(a: Point, b: Point) -> Self {
         let (x, y) = (a.x.round() as i32, a.y.round() as i32);
@@ -61,6 +195,10 @@ impl Rect {
             Point { x, y: b },
         ]
     }
+    pub fn handles(self) -> [Point; 8] {
+        let [a, _, b, _] = self.corners();
+        box_handles(a, b)
+    }
     pub fn contains(self, p: Point) -> bool {
         p.x >= self.x as f64
             && p.y >= self.y as f64
@@ -68,7 +206,9 @@ impl Rect {
             && p.y < (self.y + self.h) as f64
     }
     pub fn resize(self, index: usize, p: Point) -> Self {
-        let rect = Self::between(self.corners()[(index + 2) % 4], p);
+        let [a, _, b, _] = self.corners();
+        let (a, b) = resize_box(a, b, index, p);
+        let rect = Self::between(a, b);
         if rect.w < 2 || rect.h < 2 {
             self
         } else {
@@ -236,24 +376,24 @@ impl Mark {
 
     pub fn handles(&self) -> Vec<Point> {
         match &self.geometry {
-            Geometry::Line(a, b) | Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
-                vec![*a, *b]
-            }
+            Geometry::Line(a, b) => vec![*a, *b],
+            Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => box_handles(*a, *b).to_vec(),
             Geometry::Arrow(nodes) => nodes.clone(),
-            Geometry::Cutout(piece) => piece.target.corners().to_vec(),
+            Geometry::Cutout(piece) => piece.target.handles().to_vec(),
             _ => Vec::new(),
         }
     }
 
     pub fn move_handle(&mut self, index: usize, point: Point) {
         match &mut self.geometry {
-            Geometry::Line(a, b) | Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
-                match index {
-                    0 => *a = point,
-                    1 => *b = point,
-                    _ => {}
-                }
+            Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
+                (*a, *b) = resize_box(*a, *b, index, point);
             }
+            Geometry::Line(a, b) => match index {
+                0 => *a = point,
+                1 => *b = point,
+                _ => {}
+            },
             Geometry::Arrow(nodes) => {
                 if let Some(node) = nodes.get_mut(index) {
                     *node = point
@@ -298,7 +438,15 @@ impl Mark {
             let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / length_squared).clamp(0.0, 1.0);
             (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
         }
-        let tolerance = tolerance.max(self.style.width / 2.0);
+        let shape = matches!(
+            self.geometry,
+            Geometry::Rectangle(..) | Geometry::Ellipse(..)
+        );
+        let tolerance = if shape && !self.style.outline {
+            tolerance
+        } else {
+            tolerance.max(self.style.width / 2.0)
+        };
         match &self.geometry {
             Geometry::Pen(points) => {
                 points
@@ -321,6 +469,12 @@ impl Mark {
                 let right = a.x.max(b.x);
                 let top = a.y.min(b.y);
                 let bottom = a.y.max(b.y);
+                if self.style.interior().is_some()
+                    && (left..=right).contains(&point.x)
+                    && (top..=bottom).contains(&point.y)
+                {
+                    return true;
+                }
                 let corners = [
                     Point { x: left, y: top },
                     Point { x: right, y: top },
@@ -343,7 +497,9 @@ impl Mark {
                 }
                 let x = (point.x - (a.x + b.x) / 2.0) / rx;
                 let y = (point.y - (a.y + b.y) / 2.0) / ry;
-                ((x.hypot(y) - 1.0) * rx.min(ry)).abs() <= tolerance
+                let radius = x.hypot(y);
+                (self.style.interior().is_some() && radius <= 1.)
+                    || ((radius - 1.0) * rx.min(ry)).abs() <= tolerance
             }
             Geometry::Text(..) => self.bounds().is_some_and(|(l, t, r, b)| {
                 point.x >= l - tolerance
@@ -392,7 +548,7 @@ impl Mark {
                     (a.x - b.x).abs(),
                     (a.y - b.y).abs(),
                 );
-                cr.stroke()?;
+                self.style.paint_shape(cr)?;
             }
             Geometry::Ellipse(a, b) => {
                 let rx = (a.x - b.x).abs() / 2.0;
@@ -403,7 +559,7 @@ impl Mark {
                     cr.scale(rx, ry);
                     cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
                     cr.restore()?;
-                    cr.stroke()?;
+                    self.style.paint_shape(cr)?;
                 }
             }
             Geometry::Text(point, text) => {
@@ -422,6 +578,93 @@ mod tests {
     use gtk::cairo::{Format, ImageSurface};
 
     #[test]
+    fn box_handles_share_the_same_anchors_in_both_drawing_directions() {
+        let a = Point { x: 10., y: 20. };
+        let b = Point { x: 90., y: 60. };
+        let rect = Rect::between(a, b);
+        let expected = [
+            (15., 25., 90., 60.),
+            (10., 25., 15., 60.),
+            (10., 20., 15., 25.),
+            (15., 20., 90., 25.),
+            (10., 25., 90., 60.),
+            (10., 20., 15., 60.),
+            (10., 20., 90., 25.),
+            (15., 20., 90., 60.),
+        ];
+        for geometry in [
+            Geometry::Rectangle(a, b),
+            Geometry::Ellipse(b, a),
+            Geometry::Cutout(Cutout {
+                source: rect,
+                target: rect,
+                repair: None,
+            }),
+        ] {
+            let original = Mark {
+                geometry,
+                style: Style::default(),
+            };
+            assert_eq!(original.handles(), rect.handles());
+            for (i, bounds) in expected.iter().enumerate() {
+                let mut m = original.clone();
+                m.move_handle(i, Point { x: 15., y: 25. });
+                assert_eq!(m.bounds(), Some(*bounds));
+                if let Geometry::Cutout(c) = m.geometry {
+                    assert_eq!(c.source, rect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_can_follow_the_outline_or_keep_its_own_color() {
+        let mut s = Style::default();
+        assert!(s.outline && s.interior().is_none());
+        s.set_outline(false);
+        assert_eq!(s.interior(), Some(s.color));
+        s.color = (1., 0., 0., 1.);
+        s.set_opacity(0.25);
+        assert_eq!(s.interior(), Some((1., 0., 0., 0.25)));
+        s.set_custom_color((0., 0., 1., 1.));
+        s.color = (0., 1., 0., 1.);
+        assert_eq!(s.interior(), Some((0., 0., 1., 0.25)));
+        s.set_fill(Fill::None);
+        assert!(s.outline && s.interior().is_none());
+        s.set_fill(Fill::Custom);
+        assert_eq!(s.interior(), Some((0., 0., 1., 0.25)));
+        s.set_outline(false);
+        s.set_opacity(0.);
+        assert!(s.outline && s.interior().is_none());
+        s.set_outline(false);
+        assert!(s.interior().is_some());
+    }
+
+    #[test]
+    fn only_filled_shapes_select_by_their_interior() {
+        let a = Point { x: 10., y: 20. };
+        let b = Point { x: 90., y: 60. };
+        for geometry in [Geometry::Rectangle(a, b), Geometry::Ellipse(b, a)] {
+            let mut mark = Mark {
+                geometry,
+                style: Style::default(),
+            };
+            let center = Point { x: 50., y: 40. };
+            assert!(!mark.hit_test(center, 1.));
+            mark.style.set_fill(Fill::Match);
+            mark.style.set_opacity(0.3);
+            assert!(mark.hit_test(center, 1.));
+            mark.style.set_outline(false);
+            assert!(mark.hit_test(center, 1.));
+            if matches!(mark.geometry, Geometry::Ellipse(..)) {
+                assert!(!mark.hit_test(a, 1.));
+            }
+            mark.style.set_opacity(0.);
+            assert!(!mark.hit_test(center, 1.));
+        }
+    }
+
+    #[test]
     fn handles_change_the_requested_endpoint_without_moving_the_other() {
         let start = Point { x: 3.0, y: 8.0 };
         let end = Point { x: 21.0, y: 30.0 };
@@ -431,6 +674,7 @@ mod tests {
                 color: (1.0, 0.0, 0.0, 1.0),
                 width: 2.0,
                 text_size: 12.0,
+                ..Style::default()
             },
         };
         let replacement = Point { x: 14.0, y: 9.0 };
@@ -450,6 +694,7 @@ mod tests {
                 color: (1.0, 0.0, 0.0, 1.0),
                 width: 4.0,
                 text_size: 20.0,
+                ..Style::default()
             },
         };
         mark.translate(0.0, 20.0);

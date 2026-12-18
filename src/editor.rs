@@ -34,6 +34,14 @@ enum Tool {
     Eyedropper,
 }
 
+// Sampling is a temporary action layered over the current tool and selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Picker {
+    Color,
+    ShapeFill,
+    Repair,
+}
+
 const TOOLS: [(Tool, &str, char); 9] = [
     (Tool::Select, "Select", 'v'),
     (Tool::Move, "Move UI", 'm'),
@@ -223,6 +231,7 @@ struct Editor {
     busy: Cell<bool>,
     detecting: Cell<bool>,
     waiting: Cell<Option<Point>>,
+    pointer: Cell<Option<(f64, f64)>>,
     prompt: Cell<Option<Prompt>>,
     text: Cell<Option<(Point, bool)>>,
 }
@@ -253,6 +262,7 @@ impl Editor {
             busy: Cell::new(false),
             detecting: Cell::new(false),
             waiting: Cell::new(None),
+            pointer: Cell::new(None),
             prompt: Cell::new(None),
             text: Cell::new(None),
         });

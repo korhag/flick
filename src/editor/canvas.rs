@@ -19,6 +19,7 @@ struct Gesture {
     action: Action,
     before: Option<Mark>,
     original_crop: Option<Rect>,
+    previous_selection: Option<usize>,
 }
 
 pub(super) struct Draft {
@@ -32,7 +33,7 @@ pub(super) struct Draft {
     pub candidates: Vec<Rect>,
     pub space: bool,
     pub snap: bool,
-    pub fill_picker: bool,
+    pub picker: Option<Picker>,
     drag: Option<Gesture>,
     guides: [Option<f64>; 2],
     zoom: f64,
@@ -46,18 +47,14 @@ impl Draft {
             image: ImageSnapshot::capture(&image),
             source,
             doc: Document::default(),
-            style: Style {
-                color: (1., 0.15, 0.12, 1.),
-                width: 4.,
-                text_size: 28.,
-            },
+            style: Style::default(),
             tool: Tool::Select,
             crop: None,
             regions: Vec::new(),
             candidates: Vec::new(),
             space: false,
             snap: true,
-            fill_picker: false,
+            picker: None,
             drag: None,
             guides: [None; 2],
             zoom: 1.,
@@ -94,11 +91,58 @@ impl Draft {
         self.candidates.clear();
     }
     pub fn change_tool(&mut self, t: Tool) {
-        self.fill_picker = false;
+        if t == Tool::Eyedropper {
+            self.picker = Some(Picker::Color);
+            return;
+        }
+        self.picker = None;
+        if t == self.tool {
+            return;
+        }
         self.tool = t;
         if t != Tool::Select {
             self.doc.select(None);
             self.clear_crop();
+        }
+    }
+    pub fn active_style(&self) -> &Style {
+        if self.tool == Tool::Select {
+            if let Some(m) = self.doc.current() {
+                return &m.style;
+            }
+        }
+        &self.style
+    }
+    pub fn edit_style(&mut self, edit: impl FnOnce(&mut Style)) {
+        // Drawing keeps the last handles active, but its style is already committed.
+        if self.tool == Tool::Select && self.doc.current().is_some() {
+            self.doc.edit(|m| {
+                if !matches!(m.geometry, Geometry::Cutout(_)) {
+                    edit(&mut m.style);
+                }
+            });
+        } else {
+            edit(&mut self.style);
+        }
+    }
+    pub fn history(&mut self, redo: bool) {
+        self.clear_crop();
+        self.picker = None;
+        self.doc.history(redo);
+        if let Some(m) = self.doc.current() {
+            if !matches!(
+                (self.tool, &m.geometry),
+                (Tool::Select, _)
+                    | (Tool::Move, Geometry::Cutout(_))
+                    | (Tool::Line, Geometry::Line(..))
+                    | (Tool::Pen, Geometry::Pen(_))
+                    | (Tool::Arrow, Geometry::Arrow(_))
+                    | (Tool::Text, Geometry::Text(..))
+                    | (Tool::Rectangle, Geometry::Rectangle(..))
+                    | (Tool::Ellipse, Geometry::Ellipse(..))
+            ) {
+                self.doc.select(None);
+            }
         }
     }
     pub fn select_region(&mut self, p: Point) {
@@ -110,9 +154,6 @@ impl Draft {
             .copied()
             .collect();
         self.crop = self.candidates.first().copied();
-        if self.crop.is_some() {
-            self.tool = Tool::Select;
-        }
     }
     pub fn cycle(&mut self) {
         if !self.candidates.is_empty() {
@@ -146,7 +187,6 @@ impl Draft {
             keep_inside(&mut m, size);
             self.doc.add(m);
         }
-        self.tool = Tool::Select;
     }
     pub fn duplicate(&mut self) {
         let Some(mut m) = self
@@ -163,7 +203,6 @@ impl Draft {
         m.translate(12., 12.);
         keep_inside(&mut m, self.size());
         self.doc.add(m);
-        self.tool = Tool::Select;
     }
     pub fn nudge(&mut self, dx: f64, dy: f64) {
         let size = self.size();
@@ -211,139 +250,196 @@ impl Draft {
         }
     }
 
+    fn handle_at(&self, p: Point, tolerance: f64) -> Option<(Action, Point)> {
+        let nearest = |points: &[Point]| {
+            points
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, q)| q.distance(p) <= tolerance)
+                .min_by(|(_, a), (_, b)| a.distance(p).total_cmp(&b.distance(p)))
+        };
+        if let Some(r) = self.crop {
+            return nearest(&r.handles()).map(|(i, q)| (Action::Crop(r, i), q));
+        }
+        let m = self.doc.current()?;
+        if let Some((i, q)) = nearest(&m.handles()) {
+            return Some((Action::Handle(i), q));
+        }
+        if let Geometry::Arrow(nodes) = &m.geometry {
+            return midpoints(nodes)
+                .enumerate()
+                .find(|(_, q)| q.distance(p) <= tolerance)
+                .map(|(i, q)| (Action::Bend(i + 1), q));
+        }
+        None
+    }
+
+    pub fn cursor(&self, view: (f64, f64), pointer: Option<(f64, f64)>) -> &'static str {
+        if self.space {
+            return "grab";
+        }
+        if self.picker.is_some() {
+            return "crosshair";
+        }
+        let t = self.transform(view);
+        if let Some(pointer) = pointer {
+            let (x, y) = t.image_point(pointer);
+            let p = Point { x, y };
+            if let Some((action, _)) = self.handle_at(p, 8. / t.scale) {
+                let i = match action {
+                    Action::Crop(_, i) => i,
+                    Action::Handle(i)
+                        if self.doc.current().is_some_and(|m| {
+                            matches!(
+                                m.geometry,
+                                Geometry::Cutout(_)
+                                    | Geometry::Rectangle(..)
+                                    | Geometry::Ellipse(..)
+                            )
+                        }) =>
+                    {
+                        i
+                    }
+                    _ => return "grab",
+                };
+                return match i {
+                    0 | 2 => "nwse-resize",
+                    1 | 3 => "nesw-resize",
+                    4 | 6 => "ns-resize",
+                    _ => "ew-resize",
+                };
+            }
+            if self.crop.is_some_and(|r| r.contains(p))
+                || self.doc.current().is_some_and(
+                    |m| matches!(&m.geometry, Geometry::Cutout(c) if c.target.contains(p)),
+                )
+            {
+                return "move";
+            }
+        }
+        match self.tool {
+            Tool::Select => "default",
+            Tool::Text => "text",
+            _ => "crosshair",
+        }
+    }
+
+    fn sample(&mut self, picker: Picker, p: Point) {
+        let color = self.image.color(p);
+        match picker {
+            Picker::Color => self.edit_style(|style| {
+                // A transparent source pixel must not make the next mark invisible.
+                style.color = (color.0, color.1, color.2, 1.);
+            }),
+            Picker::ShapeFill => self.edit_style(|style| style.set_custom_color(color)),
+            Picker::Repair => self.doc.edit(|m| {
+                if let Geometry::Cutout(c) = &mut m.geometry {
+                    c.repair = Some(Repair::Solid(color));
+                }
+            }),
+        }
+    }
+
     // Return a text anchor to begin inline editing.
     pub fn begin(&mut self, view: (f64, f64), x: f64, y: f64) -> Option<Point> {
         let t = self.transform(view);
         let (x, y) = t.image_point((x, y));
         let p = Point { x, y };
-        if self.space {
-            self.drag = Some(Gesture {
-                start: p,
-                action: Action::Pan(self.pan),
-                before: None,
-                original_crop: None,
-            });
-            return None;
-        }
+        let mut g = Gesture {
+            start: p,
+            action: Action::Move,
+            before: None,
+            original_crop: self.crop,
+            previous_selection: self.doc.selected,
+        };
         let tolerance = 8. / t.scale;
-        if self.clamp(p) != p {
+        if self.space {
+            g.action = Action::Pan(self.pan);
+        } else if let Some(picker) = self.picker {
+            if self.clamp(p) == p {
+                self.picker = None;
+                self.sample(picker, p);
+            }
+            return None;
+        } else if let Some((action, handle)) = self.handle_at(p, tolerance) {
+            // Apply the drag delta to the handle, even when grabbed a few pixels off center.
+            g.start = handle;
+            g.action = action;
+            g.before = self.doc.current().cloned();
+            self.doc.node = match (&g.action, self.doc.current().map(|m| &m.geometry)) {
+                (Action::Handle(i), Some(Geometry::Arrow(nodes)))
+                    if *i > 0 && *i + 1 < nodes.len() =>
+                {
+                    Some(*i)
+                }
+                _ => None,
+            };
+        } else if self.clamp(p) != p {
             if self.tool == Tool::Select {
                 self.doc.select(None);
                 self.clear_crop();
             }
             return None;
-        }
-        let mut before = None;
-        let original_crop = self.crop;
-        let action = match self.tool {
-            Tool::Eyedropper => {
-                let color = self.image.color(p);
-                if self.fill_picker {
-                    self.doc.edit(|m| {
-                        if let Geometry::Cutout(c) = &mut m.geometry {
-                            c.repair = Some(Repair::Solid(color));
-                        }
-                    });
-                    self.fill_picker = false;
-                } else {
-                    self.style.color = color;
-                }
-                self.tool = Tool::Select;
-                return None;
-            }
-            Tool::Text => return Some(p),
-            Tool::Move => {
-                self.crop = None;
-                Action::Box
-            }
-            Tool::Select => {
-                self.doc.node = None;
-                if let Some(r) = self.crop {
-                    if let Some(i) = r.corners().iter().position(|h| h.distance(p) <= tolerance) {
-                        self.drag = Some(Gesture {
-                            start: p,
-                            action: Action::Crop(r, i),
-                            before: None,
-                            original_crop,
-                        });
-                        return None;
-                    }
+        } else if let Some(r) = self.crop.filter(|r| r.contains(p)) {
+            self.clear_crop();
+            self.doc.marks.push(self.piece(r));
+            self.doc.select(Some(self.doc.marks.len() - 1));
+        } else {
+            match self.tool {
+                Tool::Select => {
                     self.clear_crop();
-                    if r.contains(p) {
-                        self.doc.marks.push(self.piece(r));
-                        self.doc.select(Some(self.doc.marks.len() - 1));
-                        self.drag = Some(Gesture {
-                            start: p,
-                            action: Action::Move,
-                            before: None,
-                            original_crop,
-                        });
-                        return None;
-                    }
-                }
-                let handle = self.doc.current().and_then(|m| {
-                    if let Some(i) = m.handles().iter().position(|q| q.distance(p) <= tolerance) {
-                        return Some(Action::Handle(i));
-                    }
-                    if let Geometry::Arrow(nodes) = &m.geometry {
-                        return midpoints(nodes)
-                            .position(|q| q.distance(p) <= tolerance)
-                            .map(|i| Action::Bend(i + 1));
-                    }
-                    None
-                });
-                let action = if let Some(handle) = handle {
-                    handle
-                } else {
                     self.doc.select(self.hit(p, tolerance));
-                    Action::Move
-                };
-                before = self.doc.current().cloned();
-                let m = before.as_ref()?;
-                if !matches!(m.geometry, Geometry::Cutout(_)) {
-                    self.style = m.style.clone();
+                    g.before = Some(self.doc.current()?.clone());
                 }
-                if let (Action::Handle(i), Geometry::Arrow(nodes)) = (&action, &m.geometry) {
-                    if *i > 0 && *i + 1 < nodes.len() {
-                        self.doc.node = Some(*i);
+                Tool::Move => {
+                    if self.doc.current().is_some_and(
+                        |m| matches!(&m.geometry, Geometry::Cutout(c) if c.target.contains(p)),
+                    ) {
+                        g.before = self.doc.current().cloned();
+                    } else {
+                        self.doc.select(None);
+                        self.crop = None;
+                        g.action = Action::Box;
                     }
                 }
-                action
+                Tool::Text => return Some(p),
+                tool => {
+                    let geometry = match tool {
+                        Tool::Pen => Geometry::Pen(Arc::new(vec![p])),
+                        Tool::Arrow => Geometry::Arrow(vec![p, p]),
+                        Tool::Line => Geometry::Line(p, p),
+                        Tool::Rectangle => Geometry::Rectangle(p, p),
+                        Tool::Ellipse => Geometry::Ellipse(p, p),
+                        _ => unreachable!(),
+                    };
+                    self.doc.marks.push(Mark {
+                        geometry,
+                        style: self.style.clone(),
+                    });
+                    self.doc.select(Some(self.doc.marks.len() - 1));
+                    g.action = Action::Draw;
+                }
             }
-            tool => {
-                let geometry = match tool {
-                    Tool::Pen => Geometry::Pen(Arc::new(vec![p])),
-                    Tool::Arrow => Geometry::Arrow(vec![p, p]),
-                    Tool::Line => Geometry::Line(p, p),
-                    Tool::Rectangle => Geometry::Rectangle(p, p),
-                    Tool::Ellipse => Geometry::Ellipse(p, p),
-                    _ => unreachable!(),
-                };
-                self.doc.marks.push(Mark {
-                    geometry,
-                    style: self.style.clone(),
-                });
-                self.doc.select(Some(self.doc.marks.len() - 1));
-                Action::Draw
-            }
-        };
-        self.drag = Some(Gesture {
-            start: p,
-            action,
-            before,
-            original_crop,
-        });
+        }
+        self.drag = Some(g);
         None
     }
 
     pub fn double_click(&mut self, view: (f64, f64), x: f64, y: f64) -> Option<(Point, String)> {
-        if self.tool != Tool::Select || self.space {
+        if !matches!(self.tool, Tool::Select | Tool::Arrow) || self.space || self.picker.is_some() {
             return None;
+        }
+        if self.tool == Tool::Arrow {
+            self.cancel_drag();
         }
         let t = self.transform(view);
         let (x, y) = t.image_point((x, y));
         let p = Point { x, y };
         let i = self.hit(p, 8. / t.scale)?;
+        if self.tool == Tool::Arrow && self.doc.selected != Some(i) {
+            return None;
+        }
         let m = self.doc.marks[i].clone();
         if !matches!(m.geometry, Geometry::Arrow(_) | Geometry::Text(..)) {
             return None;
@@ -449,14 +545,17 @@ impl Draft {
         self.guides = [None; 2];
         match g.action {
             Action::Pan(pan) => self.pan = pan,
-            Action::Box | Action::Crop(..) => self.crop = g.original_crop,
+            Action::Box | Action::Crop(..) => {
+                self.crop = g.original_crop;
+                self.doc.select(g.previous_selection);
+            }
             _ => {
                 if let Some(i) = self.doc.selected {
                     if let Some(old) = g.before {
                         self.doc.marks[i] = old;
                     } else {
                         self.doc.marks.remove(i);
-                        self.doc.select(None);
+                        self.doc.select(g.previous_selection);
                         self.crop = g.original_crop;
                     }
                     self.doc.node = None;
@@ -464,23 +563,24 @@ impl Draft {
             }
         }
     }
-    pub fn end(&mut self) {
-        let Some(g) = self.drag.take() else { return };
+    // Only a missed Move UI click needs to wait for boundary detection.
+    pub fn end(&mut self) -> Option<Point> {
+        let g = self.drag.take()?;
         self.guides = [None; 2];
         match g.action {
-            Action::Pan(_) | Action::Crop(..) => return,
+            Action::Pan(_) | Action::Crop(..) => return None,
             Action::Box => {
                 if self.crop.is_none_or(|r| r.w < 3 || r.h < 3) {
                     self.select_region(g.start);
+                    return self.crop.is_none().then_some(g.start);
                 } else {
                     self.candidates.clear();
-                    self.tool = Tool::Select;
                 }
-                return;
+                return None;
             }
             _ => {}
         }
-        let Some(i) = self.doc.selected else { return };
+        let i = self.doc.selected?;
         let m = &self.doc.marks[i];
         let empty = match &m.geometry {
             Geometry::Cutout(c) => g.before.is_none() && c.source == c.target,
@@ -492,12 +592,10 @@ impl Draft {
         if empty {
             self.drag = Some(g);
             self.cancel_drag();
-            return;
+            return None;
         }
         self.doc.record(i, g.before, Some(m.clone()));
-        if self.tool != Tool::Pen {
-            self.tool = Tool::Select;
-        }
+        None
     }
 
     pub fn draw(&self, cr: &cairo::Context, w: i32, h: i32) -> Result<(), cairo::Error> {
@@ -540,7 +638,12 @@ impl Draft {
             .or_else(|| selected.and_then(Mark::bounds));
         if let Some((l, top, r, b)) = bounds {
             let exact = self.crop.is_some()
-                || selected.is_some_and(|m| matches!(m.geometry, Geometry::Cutout(_)));
+                || selected.is_some_and(|m| {
+                    matches!(
+                        m.geometry,
+                        Geometry::Cutout(_) | Geometry::Rectangle(..) | Geometry::Ellipse(..)
+                    )
+                });
             let pad = if exact { 0. } else { 5. * unit };
             cr.set_source_rgb(0.14, 0.64, 1.);
             cr.set_line_width(1.5 * unit);
@@ -550,7 +653,7 @@ impl Draft {
             cr.set_dash(&[], 0.);
             let handles = self
                 .crop
-                .map(|r| r.corners().to_vec())
+                .map(|r| r.handles().to_vec())
                 .or_else(|| selected.map(Mark::handles))
                 .unwrap_or_default();
             for (i, p) in handles.into_iter().enumerate() {
@@ -654,6 +757,138 @@ mod tests {
         im.fill(0x303030ff);
         Draft::new(im).unwrap()
     }
+    #[test]
+    fn repeated_drawing_sampling_and_history_preserve_the_active_tool() {
+        let view = (300., 200.);
+        for tool in [
+            Tool::Line,
+            Tool::Arrow,
+            Tool::Pen,
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Text,
+        ] {
+            let mut d = blank();
+            d.change_tool(tool);
+            for y in [20., 100.] {
+                if let Some(origin) = d.begin(view, 20., y) {
+                    d.place_text(origin, "Sample".into(), false);
+                } else {
+                    d.update(view, 100., 50.);
+                    d.end();
+                }
+                assert_eq!(d.tool, tool);
+                let before = d.doc.current().unwrap().clone();
+                d.edit_style(|s| s.width = 10.);
+                d.change_tool(Tool::Eyedropper);
+                assert_eq!(d.picker, Some(Picker::Color));
+                d.begin(view, 200., 40.);
+                assert_eq!(d.picker, None);
+                assert_eq!(d.tool, tool);
+                assert_eq!(d.doc.current(), Some(&before));
+            }
+            assert_eq!(d.doc.marks.len(), 2);
+            assert_eq!(d.doc.marks[0].style, Style::default());
+            assert_eq!(
+                d.doc.marks[1].style.color,
+                d.image.color(Point { x: 200., y: 40. })
+            );
+            assert_eq!(d.doc.marks[1].style.width, 10.);
+            d.duplicate();
+            assert_eq!(d.tool, tool);
+            d.history(false);
+            assert_eq!(d.tool, tool);
+            d.history(true);
+            assert_eq!(d.tool, tool);
+            assert_eq!(d.doc.marks.len(), 3);
+        }
+    }
+
+    #[test]
+    fn shape_handles_edit_geometry_while_style_changes_wait_for_the_next_shape() {
+        let mut d = blank();
+        let view = (300., 200.);
+        d.change_tool(Tool::Rectangle);
+        d.begin(view, 30., 20.);
+        d.update(view, 80., 40.);
+        d.end();
+        d.picker = Some(Picker::ShapeFill);
+        d.begin(view, 110., 40.);
+        assert!(!d.busy());
+        assert_eq!(d.tool, Tool::Rectangle);
+        assert_eq!(d.style.color, Style::default().color);
+        d.edit_style(|s| s.set_opacity(0.45));
+        let next = d.style.clone();
+        assert_eq!(next.fill, crate::annotation::Fill::Custom);
+        assert_eq!(d.cursor(view, Some((110., 40.))), "ew-resize");
+        d.begin(view, 111., 42.);
+        d.update(view, 20., 17.);
+        d.end();
+        let first = d.doc.current().unwrap();
+        assert_eq!(first.bounds(), Some((30., 20., 130., 60.)));
+        assert_eq!(first.style, Style::default());
+        assert_eq!(d.tool, Tool::Rectangle);
+        d.begin(view, 56., 36.);
+        d.update(view, 18., 8.);
+        d.end();
+        assert_eq!(d.doc.marks.len(), 2);
+        assert_eq!(d.doc.current().unwrap().style, next);
+        d.change_tool(Tool::Select);
+        d.edit_style(|s| s.set_outline(false));
+        assert!(!d.active_style().outline);
+        assert_eq!(d.style, next);
+        d.history(false);
+        assert_eq!(*d.active_style(), next);
+        d.history(true);
+        assert!(!d.active_style().outline);
+    }
+
+    #[test]
+    fn move_ui_resizes_regions_and_copies_and_keeps_repair_sampling_separate() {
+        let mut d = blank();
+        d.change_tool(Tool::Move);
+        let view = (600., 400.);
+        d.begin(view, 20., 40.);
+        d.update(view, 160., 80.);
+        assert!(d.end().is_none());
+        assert_eq!(d.tool, Tool::Move);
+        assert_eq!(d.cursor(view, Some((100., 120.))), "ns-resize");
+        d.begin(view, 100., 120.);
+        d.update(view, 24., 20.);
+        d.end();
+        let source = Rect {
+            x: 10,
+            y: 20,
+            w: 80,
+            h: 50,
+        };
+        assert_eq!(d.crop, Some(source));
+        assert!(!d.doc.dirty());
+        d.begin(view, 100., 90.);
+        d.update(view, 180., 0.);
+        assert!(d.end().is_none());
+        d.picker = Some(Picker::Repair);
+        d.begin(view, 10., 10.);
+        assert_eq!(d.tool, Tool::Move);
+        assert_eq!(d.picker, None);
+        assert_eq!(d.style, Style::default());
+        d.duplicate();
+        let original = d.doc.current().unwrap().clone();
+        let right = original.handles()[5];
+        d.begin(view, right.x * 2., right.y * 2.);
+        d.update(view, 40., 30.);
+        d.end();
+        let Geometry::Cutout(c) = d.doc.current().unwrap().geometry else {
+            panic!()
+        };
+        assert_eq!(c.source, source);
+        assert!(c.repair.is_none());
+        assert_eq!((c.target.w, c.target.h), (100, 50));
+        assert_eq!(d.tool, Tool::Move);
+        d.history(false);
+        assert_eq!(d.doc.current(), Some(&original));
+    }
+
     #[test]
     fn a_gesture_is_one_step_and_the_margin_is_not_editable() {
         let mut d = blank();
@@ -788,7 +1023,7 @@ mod tests {
         d.begin(view, 40., 30.);
         d.update(view, 140., 0.);
         d.end();
-        assert_eq!(d.tool, Tool::Select);
+        assert_eq!(d.tool, Tool::Arrow);
         d.begin(view, 110., 30.);
         d.update(view, 0., 70.);
         d.end();

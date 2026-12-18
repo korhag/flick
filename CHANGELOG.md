@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.50] - 2026-12-18
+
+### Added
+
+- Fill rectangles and ellipses with the outline color or a custom color. Sample a fill from the image, adjust its opacity, or turn off the outline for a borderless highlight.
+- Resize shapes and Move UI selections from the center of any edge or from any corner.
+
+### Changed
+
+- Keep drawing with your chosen tool after each mark, edit or undo. The eyedropper returns to that tool after sampling.
+- Adjust the last mark with its handles while drawing. Color and width changes apply to new marks until you choose Select to edit an existing one.
+
 ## [0.1.49] - 2026-12-18
 
 ### Added

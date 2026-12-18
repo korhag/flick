@@ -122,6 +122,7 @@ mod tests {
                 color: (1., 0., 0., 1.),
                 width: 2.,
                 text_size: 12.,
+                ..Style::default()
             },
         }
     }

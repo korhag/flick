@@ -1,5 +1,5 @@
 use super::*;
-use crate::annotation::Rgba;
+use crate::annotation::{Fill, Rgba};
 
 pub(super) struct Controls {
     pub work: gtk::Box,
@@ -16,6 +16,15 @@ pub(super) struct Controls {
     copy: gtk::Button,
     cancel: gtk::Button,
     color: gtk::ColorDialogButton,
+    outline: gtk::CheckButton,
+    fill_button: gtk::MenuButton,
+    pub fill_menu: gtk::Popover,
+    fill_label: gtk::Label,
+    preview: gtk::DrawingArea,
+    modes: [(Fill, gtk::CheckButton); 3],
+    fill_color: gtk::ColorDialogButton,
+    opacity: gtk::SpinButton,
+    pick_fill: gtk::Button,
     width: gtk::SpinButton,
     text_size: gtk::SpinButton,
     line: gtk::Box,
@@ -24,7 +33,7 @@ pub(super) struct Controls {
     duplicate: gtk::Button,
     delete: gtk::Button,
     cycle: gtk::Button,
-    fill: gtk::Button,
+    pick_repair: gtk::Button,
     clear: gtk::Button,
     automatic: gtk::Button,
     bar: gtk::Box,
@@ -146,17 +155,79 @@ impl Controls {
         let cycle = button("Next boundary", "Cycle through nested panels and buttons");
         let duplicate = button("Duplicate", "Duplicate selection (Ctrl+D)");
         let delete = button("Delete", "Delete selected item (Del)");
-        let fill = button(
+        let pick_repair = button(
             "Pick fill",
             "Pick a color from the image for the original location",
         );
         let clear = button("Transparent", "Make the original location transparent");
         let automatic = button("Auto fill", "Restore sampled background");
+        let outline = gtk::CheckButton::with_label("Outline");
+        outline.set_tooltip_text(Some("Show the shape border"));
+        let fill_menu = gtk::Popover::new();
+        let fill_options = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        margins(&fill_options);
+        let modes = [
+            (Fill::None, gtk::CheckButton::with_label("No fill")),
+            (Fill::Match, gtk::CheckButton::with_label("Match outline")),
+            (Fill::Custom, gtk::CheckButton::with_label("Custom color")),
+        ];
+        for (_, mode) in &modes[1..] {
+            mode.set_group(Some(&modes[0].1));
+        }
+        fill_options.append(&modes[0].1);
+        fill_options.append(&modes[1].1);
+        let custom = row();
+        let dialog = gtk::ColorDialog::builder()
+            .title("Fill color")
+            .with_alpha(false)
+            .build();
+        let fill_color = gtk::ColorDialogButton::new(Some(dialog));
+        fill_color.set_tooltip_text(Some("Choose a custom fill color"));
+        modes[2].1.set_hexpand(true);
+        custom.append(&modes[2].1);
+        custom.append(&fill_color);
+        fill_options.append(&custom);
+        fill_options.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let opacity_row = row();
+        let opacity = gtk::SpinButton::with_range(0., 100., 1.);
+        opacity.set_numeric(true);
+        opacity.set_tooltip_text(Some("Fill opacity in percent"));
+        opacity_row.append(&gtk::Label::new(Some("Opacity")));
+        opacity_row.append(&opacity);
+        opacity_row.append(&gtk::Label::new(Some("%")));
+        fill_options.append(&opacity_row);
+        fill_menu.set_child(Some(&fill_options));
+        let fill_button = gtk::MenuButton::builder()
+            .popover(&fill_menu)
+            .always_show_arrow(true)
+            .tooltip_text("Choose a shape fill and its opacity")
+            .build();
+        let summary = row();
+        let preview = gtk::DrawingArea::builder()
+            .content_width(24)
+            .content_height(18)
+            .valign(gtk::Align::Center)
+            .build();
+        let fill_label = gtk::Label::new(None);
+        summary.append(&preview);
+        summary.append(&fill_label);
+        fill_button.set_child(Some(&summary));
+        let pick_fill = button("Pick Fill", "Sample the fill color from the image");
+        controls.append(&outline);
         controls.append(&color);
         controls.append(&line);
+        controls.append(&fill_button);
+        controls.append(&pick_fill);
         controls.append(&font);
         controls.append(&snap);
-        for b in [&cycle, &duplicate, &delete, &fill, &automatic, &clear] {
+        for b in [
+            &cycle,
+            &duplicate,
+            &delete,
+            &pick_repair,
+            &automatic,
+            &clear,
+        ] {
             controls.append(b);
         }
         let options = scroller(&controls);
@@ -230,6 +301,15 @@ impl Controls {
             copy,
             cancel,
             color,
+            outline,
+            fill_button,
+            fill_menu,
+            fill_label,
+            preview,
+            modes,
+            fill_color,
+            opacity,
+            pick_fill,
             width,
             text_size,
             line,
@@ -238,7 +318,7 @@ impl Controls {
             duplicate,
             delete,
             cycle,
-            fill,
+            pick_repair,
             clear,
             automatic,
             bar,
@@ -257,6 +337,15 @@ impl Controls {
 
 fn as_color(c: Rgba) -> gdk::RGBA {
     gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32)
+}
+
+fn rgba(c: gdk::RGBA) -> Rgba {
+    (
+        c.red() as f64,
+        c.green() as f64,
+        c.blue() as f64,
+        c.alpha() as f64,
+    )
 }
 
 impl Editor {
@@ -283,25 +372,54 @@ impl Editor {
             || matches!(current.map(|m| &m.geometry), Some(Geometry::Text(..)));
         let styled = (!cut && current.is_some())
             || !matches!(d.tool, Tool::Move | Tool::Select | Tool::Eyedropper);
+        let shape = matches!(d.tool, Tool::Rectangle | Tool::Ellipse)
+            || matches!(
+                current.map(|m| &m.geometry),
+                Some(Geometry::Rectangle(..) | Geometry::Ellipse(..))
+            );
         ui.prompt.set_visible(blocked);
         ui.bar.set_sensitive(!blocked && self.text.get().is_none());
         ui.options
             .set_visible(!blocked && self.text.get().is_none());
         ui.entry_row
             .set_visible(!blocked && self.text.get().is_some());
+        let active = if d.picker.is_some() {
+            Tool::Eyedropper
+        } else {
+            d.tool
+        };
         for (tool, button) in &ui.tools {
-            button.set_active(*tool == d.tool);
+            button.set_active(*tool == active);
         }
         ui.undo.set_sensitive(d.doc.can_undo());
         ui.redo.set_sensitive(d.doc.can_redo());
         ui.color.set_visible(styled);
         ui.line.set_visible(styled && !text);
         ui.font.set_visible(text);
-        let style = if !cut {
-            current.map(|m| &m.style).unwrap_or(&d.style)
-        } else {
-            &d.style
-        };
+        let style = d.active_style();
+        ui.outline.set_visible(shape);
+        ui.fill_button.set_visible(shape);
+        ui.pick_fill.set_visible(shape);
+        ui.line.set_sensitive(!shape || style.outline);
+        if shape {
+            ui.outline.set_active(style.outline);
+            for (mode, b) in &ui.modes {
+                if *mode == style.fill {
+                    b.set_active(true);
+                }
+            }
+            let (r, g, b) = style.custom_color();
+            ui.fill_color.set_rgba(&as_color((r, g, b, 1.)));
+            ui.opacity.set_sensitive(style.fill != Fill::None);
+            ui.opacity.set_value(style.opacity * 100.);
+            if style.fill == Fill::None {
+                ui.fill_label.set_label("No fill");
+            } else {
+                ui.fill_label
+                    .set_label(&format!("Fill {:.0}%", style.opacity * 100.));
+            }
+            ui.preview.queue_draw();
+        }
         ui.color.set_rgba(&as_color(style.color));
         ui.width.set_value(style.width);
         ui.text_size.set_value(style.text_size);
@@ -317,40 +435,43 @@ impl Editor {
         } else {
             "Delete"
         });
-        for b in [&ui.fill, &ui.clear, &ui.automatic] {
+        for b in [&ui.pick_repair, &ui.clear, &ui.automatic] {
             b.set_visible(repair);
         }
-        ui.area.set_cursor_from_name(Some(if d.space {
-            "grab"
-        } else if d.crop.is_some() {
-            "move"
-        } else {
-            match d.tool {
-                Tool::Select => "default",
-                Tool::Text => "text",
-                _ => "crosshair",
-            }
-        }));
+        ui.area
+            .set_cursor_from_name(Some(d.cursor(self.view(), self.pointer.get())));
         let tip = if self.busy.get() {
             None
         } else if blocked {
             Some("Esc to keep editing")
         } else if self.text.get().is_some() {
             Some("Enter to apply text   ·   Esc to cancel")
-        } else if d.fill_picker {
-            Some("Click the background color to fill the original location")
+        } else if let Some(picker) = d.picker {
+            Some(match picker {
+                Picker::Color => "Click the image to sample a color   ·   Esc to cancel",
+                Picker::ShapeFill => "Click the image to sample a fill color   ·   Esc to cancel",
+                Picker::Repair => {
+                    "Click a background color for the original location   ·   Esc to cancel"
+                }
+            })
         } else if d.crop.is_some() {
             Some(
-                "Drag to move   ·   Drag corners to adjust the selection   ·   Ctrl+D to duplicate",
+                "Drag to move   ·   Drag a corner or edge handle to resize   ·   Ctrl+D to duplicate",
             )
+        } else if cut {
+            Some("Drag to move or resize   ·   Arrow keys to nudge   ·   Shift for 10 pixels")
         } else if d.tool == Tool::Move {
             Some(if self.detecting.get() {
                 "Finding interface boundaries…   Click a control or drag to select manually."
             } else {
                 "Click a button or panel to select it, or drag a rectangle."
             })
-        } else if cut {
-            Some("Drag to move or resize   ·   Arrow keys to nudge   ·   Shift for 10 pixels")
+        } else if shape && d.tool == Tool::Select {
+            Some("Drag a handle to resize   ·   Use Outline and Fill to change the selected shape")
+        } else if shape || d.tool == Tool::Line {
+            Some(
+                "Drag to draw again   ·   Drag a handle to resize   ·   V to edit an existing mark",
+            )
         } else if matches!(current.map(|m| &m.geometry), Some(Geometry::Arrow(_))) {
             Some("Drag a blue dot to bend   ·   Double-click the arrow to add a point   ·   Delete removes a selected bend")
         } else if d.tool == Tool::Text {
@@ -411,15 +532,11 @@ impl Editor {
         self.refresh();
         self.ui.area.grab_focus();
     }
-    fn style(&self, edit: impl Fn(&mut Style)) {
+    fn style(&self, edit: impl FnOnce(&mut Style)) {
         if self.syncing.get() || self.draft.borrow().busy() {
             return;
         }
-        {
-            let mut d = self.draft.borrow_mut();
-            edit(&mut d.style);
-            d.doc.edit(|m| edit(&mut m.style));
-        }
+        self.draft.borrow_mut().edit_style(edit);
         self.refresh();
     }
     fn set_repair(&self, fill: Option<Repair>) {
@@ -438,8 +555,7 @@ impl Editor {
                     c.repair = Some(fill);
                 }
             });
-            d.tool = Tool::Select;
-            d.fill_picker = false;
+            d.picker = None;
         }
         self.refresh();
     }
@@ -459,16 +575,57 @@ impl Editor {
         ui.color.connect_rgba_notify(glib::clone!(
             #[weak(rename_to=e)]
             self,
-            move |b| {
-                let c = b.rgba();
-                e.style(|s| {
-                    s.color = (
-                        c.red() as f64,
-                        c.green() as f64,
-                        c.blue() as f64,
-                        c.alpha() as f64,
-                    )
-                });
+            move |b| e.style(|s| s.color = rgba(b.rgba()))
+        ));
+        ui.outline.connect_toggled(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| e.style(|s| s.set_outline(b.is_active()))
+        ));
+        for &(fill, ref button) in &ui.modes {
+            button.connect_toggled(glib::clone!(
+                #[weak(rename_to=e)]
+                self,
+                move |b| if b.is_active() {
+                    e.style(|s| s.set_fill(fill));
+                }
+            ));
+        }
+        ui.fill_color.connect_rgba_notify(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| e.style(|s| s.set_custom_color(rgba(b.rgba())))
+        ));
+        ui.opacity.connect_value_changed(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| e.style(|s| s.set_opacity(b.value() / 100.))
+        ));
+        ui.preview.set_draw_func(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |_, cr, w, h| {
+                for y in 0..(h + 4) / 5 {
+                    for x in 0..(w + 4) / 5 {
+                        let v = if (x + y) % 2 == 0 { 0.95 } else { 0.67 };
+                        cr.set_source_rgb(v, v, v);
+                        cr.rectangle((x * 5) as f64, (y * 5) as f64, 5., 5.);
+                        let _ = cr.fill();
+                    }
+                }
+                let mut style = e.draft.borrow().active_style().clone();
+                style.width = 2.;
+                let sample = Mark {
+                    geometry: Geometry::Rectangle(
+                        Point { x: 1., y: 1. },
+                        Point {
+                            x: w as f64 - 1.,
+                            y: h as f64 - 1.,
+                        },
+                    ),
+                    style,
+                };
+                let _ = sample.draw(cr);
             }
         ));
         ui.width.connect_value_changed(glib::clone!(
@@ -512,12 +669,14 @@ impl Editor {
         clicked!(duplicate, e, e.modify(Draft::duplicate));
         clicked!(delete, e, e.modify(|d| d.doc.delete()));
         clicked!(
-            fill,
+            pick_fill,
             e,
-            e.modify(|d| {
-                d.tool = Tool::Eyedropper;
-                d.fill_picker = true;
-            })
+            e.modify(|d| d.picker = Some(Picker::ShapeFill))
+        );
+        clicked!(
+            pick_repair,
+            e,
+            e.modify(|d| d.picker = Some(Picker::Repair))
         );
         clicked!(automatic, e, e.set_repair(None));
         clicked!(

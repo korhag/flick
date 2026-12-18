@@ -17,17 +17,7 @@ impl Editor {
         self.modify(|d| d.change_tool(tool));
     }
     pub(super) fn history(&self, redo: bool) {
-        self.modify(|d| {
-            d.clear_crop();
-            d.fill_picker = false;
-            d.doc.history(redo);
-            if d.tool != Tool::Pen {
-                d.tool = Tool::Select;
-            }
-            if let Some(m) = d.doc.current() {
-                d.style = m.style.clone();
-            }
-        });
+        self.modify(|d| d.history(redo));
     }
     pub(super) fn key(
         self: &Rc<Self>,
@@ -38,7 +28,7 @@ impl Editor {
         if self.busy.get() {
             return Stop;
         }
-        if self.ui.menu.is_mapped() {
+        if self.ui.menu.is_mapped() || self.ui.fill_menu.is_mapped() {
             return Proceed;
         }
         if self.prompt.get().is_some() {
@@ -59,11 +49,10 @@ impl Editor {
             if self.draft.borrow().busy() {
                 self.draft.borrow_mut().cancel_drag();
                 self.refresh();
-            } else if self.draft.borrow().crop.is_some() || self.draft.borrow().fill_picker {
-                self.modify(|d| {
-                    d.clear_crop();
-                    d.change_tool(Tool::Select);
-                });
+            } else if self.draft.borrow().picker.is_some() {
+                self.modify(|d| d.picker = None);
+            } else if self.draft.borrow().crop.is_some() {
+                self.modify(Draft::clear_crop);
             } else {
                 self.request_exit(false);
             }
@@ -120,16 +109,8 @@ impl Editor {
         }
         Stop
     }
-    fn view(&self) -> (f64, f64) {
+    pub(super) fn view(&self) -> (f64, f64) {
         (self.ui.area.width() as f64, self.ui.area.height() as f64)
-    }
-    fn point(&self, x: f64, y: f64) -> Point {
-        let (x, y) = self
-            .draft
-            .borrow()
-            .transform(self.view())
-            .image_point((x, y));
-        Point { x, y }
     }
     pub(super) fn wire_canvas(self: &Rc<Self>) {
         let area = &self.ui.area;
@@ -144,27 +125,12 @@ impl Editor {
         ));
         let drag = gtk::GestureDrag::new();
         let clicks = gtk::GestureClick::new();
-        let start = Rc::new(Cell::new(None));
         drag.connect_drag_begin(glib::clone!(
             #[weak(rename_to=e)]
             self,
-            #[strong]
-            start,
             move |_, x, y| {
                 e.ui.area.grab_focus();
                 e.waiting.set(None);
-                let p = e.point(x, y);
-                let d = e.draft.borrow();
-                start.set(
-                    (!d.space
-                        && d.tool == Tool::Move
-                        && p.x >= 0.
-                        && p.x < d.image.width as f64
-                        && p.y >= 0.
-                        && p.y < d.image.height as f64)
-                        .then_some(p),
-                );
-                drop(d);
                 let editing = e.draft.borrow_mut().begin(e.view(), x, y);
                 if let Some(p) = editing {
                     e.edit_text(p, None);
@@ -185,10 +151,9 @@ impl Editor {
             #[weak(rename_to=e)]
             self,
             move |_, _, _| {
-                let point = start.take();
-                e.draft.borrow_mut().end();
+                let point = e.draft.borrow_mut().end();
                 e.refresh();
-                if point.is_some() && e.draft.borrow().tool == Tool::Move {
+                if point.is_some() {
                     if e.detecting.get() {
                         e.waiting.set(point);
                     } else {
@@ -222,12 +187,23 @@ impl Editor {
         area.add_controller(drag.clone());
         area.add_controller(clicks.clone());
         drag.group_with(&clicks);
-        let position = Rc::new(Cell::new((0., 0.)));
         let motion = gtk::EventControllerMotion::new();
         motion.connect_motion(glib::clone!(
-            #[strong]
-            position,
-            move |_, x, y| position.set((x, y))
+            #[weak(rename_to=e)]
+            self,
+            move |_, x, y| {
+                e.pointer.set(Some((x, y)));
+                let d = e.draft.borrow();
+                if !d.busy() {
+                    e.ui.area
+                        .set_cursor_from_name(Some(d.cursor(e.view(), e.pointer.get())));
+                }
+            }
+        ));
+        motion.connect_leave(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |_| e.pointer.set(None)
         ));
         area.add_controller(motion);
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
@@ -242,8 +218,10 @@ impl Editor {
                         .current_event_state()
                         .contains(gdk::ModifierType::CONTROL_MASK)
                 {
-                    e.draft.borrow_mut().zoom(e.view(), position.get(), dy);
-                    e.ui.area.queue_draw();
+                    e.draft
+                        .borrow_mut()
+                        .zoom(e.view(), e.pointer.get().unwrap_or_default(), dy);
+                    e.refresh();
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
