@@ -148,7 +148,7 @@ impl DiskCache {
     pub fn key(uri: &str, revision: &str) -> String {
         let mut checksum =
             glib::Checksum::new(glib::ChecksumType::Sha256).expect("SHA-256 is available");
-        checksum.update(b"flick-thumbnail-v1\0");
+        checksum.update(b"flick-thumbnail-v2\0");
         checksum.update(uri.as_bytes());
         checksum.update(b"\0");
         checksum.update(revision.as_bytes());

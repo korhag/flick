@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.48] - 2026-12-18
+
+### Added
+
+- Press Ctrl+V or right-click and choose Paste Image to open a screenshot or a copied local image file. If you already have an image or edit open, it stays in its own window.
+- Annotate pasted screenshots or press Ctrl+S to save them as PNG files. Flick keeps them in memory until you choose where to save.
+
+### Changed
+
+- Launch Flick without a file to choose Open or Paste Image. Ctrl+O opens the file picker from this screen.
+
+## [0.1.47] - 2026-12-18
+
+### Added
+
+- Rearrange screenshots with Move UI. Click a button or panel to find its edges, or drag a selection, then move, resize or duplicate it. Adjust the automatic background fill, snap to nearby controls or nudge with the arrow keys.
+- Bend arrows at their midpoints and double-click the shaft to add more bends.
+- Undo and redo annotation edits with Ctrl+Z and Ctrl+Y. Use the new tool icons and keyboard shortcuts to switch tools.
+- Copy the edited image to the clipboard with Ctrl+Shift+C.
+
+### Changed
+
+- Annotate images, edit text and confirm changes inside the viewer, including in fullscreen.
+- Save a numbered PNG beside the original with Ctrl+S or choose a new destination with Ctrl+Shift+S. Copies saved in the current folder appear without rescanning it.
+
+### Fixed
+
+- Open folders and videos in their own views and prevent late image loads from changing the active view.
+- Keep PNG orientation consistent across thumbnails, previews, annotation and saved rotations.
+- Keep marks inside the image so the preview matches the exported result.
+
 ## [0.1.46] - 2026-12-10
 
 ### Added

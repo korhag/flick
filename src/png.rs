@@ -59,6 +59,72 @@ pub fn first_frame(data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     Err("Incomplete PNG")
 }
 
+/// Read PNG orientation alongside the decoder, including chunks after IDAT.
+/// Skip pixel payloads without accumulating a second copy of the source.
+#[derive(Default)]
+pub(crate) struct OrientationProbe {
+    header: Vec<u8>,
+    signature: bool,
+    remaining: usize,
+    exif: Option<Vec<u8>>,
+    finished: bool,
+}
+
+impl OrientationProbe {
+    pub fn push(&mut self, mut data: &[u8]) {
+        while !data.is_empty() && !self.finished {
+            if self.remaining > 0 {
+                let count = self.remaining.min(data.len());
+                if let Some(exif) = &mut self.exif {
+                    exif.extend_from_slice(&data[..count]);
+                }
+                data = &data[count..];
+                self.remaining -= count;
+                if self.remaining == 0 && self.exif.is_some() {
+                    self.finished = true;
+                }
+                continue;
+            }
+            let n = (8 - self.header.len()).min(data.len());
+            self.header.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.header.len() != 8 {
+                return;
+            }
+            if !self.signature {
+                self.finished = self.header != SIGNATURE;
+                self.signature = true;
+            } else {
+                let len = u32::from_be_bytes(self.header[..4].try_into().unwrap()) as usize;
+                self.remaining = len.saturating_add(4); // include CRC
+                match &self.header[4..] {
+                    b"eXIf" if len <= 1024 * 1024 => self.exif = Some(Vec::new()),
+                    b"IEND" => self.finished = true,
+                    _ => {}
+                }
+            }
+            self.header.clear();
+        }
+    }
+    pub fn apply(self, image: gtk::gdk_pixbuf::Pixbuf) -> gtk::gdk_pixbuf::Pixbuf {
+        if image.option("orientation").is_none() && self.remaining == 0 {
+            if let Some(exif) = self.exif {
+                if let Ok(Some(value)) = crate::rotation::tiff_orientation(&exif[..exif.len() - 4])
+                {
+                    image.set_option("orientation", &value.to_string());
+                }
+            }
+        }
+        image.apply_embedded_orientation().unwrap_or(image)
+    }
+}
+
+pub(crate) fn oriented(image: gtk::gdk_pixbuf::Pixbuf, bytes: &[u8]) -> gtk::gdk_pixbuf::Pixbuf {
+    let mut probe = OrientationProbe::default();
+    probe.push(bytes);
+    probe.apply(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +134,31 @@ mod tests {
         chunk.extend_from_slice(data);
         chunk.extend_from_slice(&[0; 4]);
         chunk
+    }
+    #[test]
+    fn split_stream_reads_orientation_after_the_image_payload() {
+        let mut data = SIGNATURE.to_vec();
+        data.extend(chunk(b"IDAT", b"pixels"));
+        data.extend(chunk(
+            b"eXIf",
+            &[
+                b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0,
+                0,
+            ],
+        ));
+        data.extend(chunk(b"IEND", b""));
+        for step in [1, 3, 8, 32, 128] {
+            let mut probe = OrientationProbe::default();
+            for part in data.chunks(step) {
+                probe.push(part);
+            }
+            let image =
+                gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 2, 1)
+                    .unwrap();
+            image.fill(0);
+            let image = probe.apply(image);
+            assert_eq!((image.width(), image.height()), (1, 2));
+        }
     }
     #[test]
     fn removes_animation_chunks_and_preserves_default_image_chunks() {

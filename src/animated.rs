@@ -264,12 +264,11 @@ pub fn start(file: gio::File) -> Option<Playback> {
             return;
         }
         let buffered = gio::BufferedInputStream::new(&input);
-        if ext == "webp" {
-            if buffered.fill(32, Some(&worker_cancel)).is_err()
-                || !animated_webp(&buffered.peek_buffer())
-            {
-                return;
-            }
+        if ext == "webp"
+            && (buffered.fill(32, Some(&worker_cancel)).is_err()
+                || !animated_webp(&buffered.peek_buffer()))
+        {
+            return;
         }
         let Ok(animation) =
             gdk_pixbuf::PixbufAnimation::from_stream(&buffered, Some(&worker_cancel))

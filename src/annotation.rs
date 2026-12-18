@@ -1,5 +1,6 @@
 //! Image-coordinate annotation objects shared by the editor and export renderer.
 use gtk::cairo::{self, Context};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -7,44 +8,220 @@ pub struct Point {
     pub y: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub color: (f64, f64, f64, f64),
     pub width: f64,
     pub text_size: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Geometry {
-    Pen(Vec<Point>),
+    Pen(Arc<Vec<Point>>),
     Line(Point, Point),
-    Arrow(Point, Point),
+    Arrow(Vec<Point>),
     Rectangle(Point, Point),
     Ellipse(Point, Point),
     Text(Point, String),
+    Cutout(Cutout),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub geometry: Geometry,
     pub style: Style,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn between(a: Point, b: Point) -> Self {
+        let (x, y) = (a.x.round() as i32, a.y.round() as i32);
+        let (u, v) = (b.x.round() as i32, b.y.round() as i32);
+        Self {
+            x: x.min(u),
+            y: y.min(v),
+            w: (x - u).abs(),
+            h: (y - v).abs(),
+        }
+    }
+    pub fn corners(self) -> [Point; 4] {
+        let (x, y) = (self.x as f64, self.y as f64);
+        let (r, b) = (x + self.w as f64, y + self.h as f64);
+        [
+            Point { x, y },
+            Point { x: r, y },
+            Point { x: r, y: b },
+            Point { x, y: b },
+        ]
+    }
+    pub fn contains(self, p: Point) -> bool {
+        p.x >= self.x as f64
+            && p.y >= self.y as f64
+            && p.x < (self.x + self.w) as f64
+            && p.y < (self.y + self.h) as f64
+    }
+    pub fn resize(self, index: usize, p: Point) -> Self {
+        let rect = Self::between(self.corners()[(index + 2) % 4], p);
+        if rect.w < 2 || rect.h < 2 {
+            self
+        } else {
+            rect
+        }
+    }
+}
+
+pub type Rgba = (f64, f64, f64, f64);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Repair {
+    Solid(Rgba),
+    Gradient(Rgba, Rgba, bool),
+}
+
+/// Source rectangles always refer to the immutable full-resolution image.
+/// Copies have no repair. Moving a piece never moves its repair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cutout {
+    pub source: Rect,
+    pub target: Rect,
+    pub repair: Option<Repair>,
+}
+
+impl Point {
+    pub fn distance(self, other: Point) -> f64 {
+        (self.x - other.x).hypot(self.y - other.y)
+    }
+    fn offset(self, dx: f64, dy: f64) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+        }
+    }
+}
+
+// Interpolate the on-curve nodes with cubic Hermite spans. Shorten tangents
+// at unevenly spaced bends so a short span cannot overshoot a long one.
+fn span(nodes: &[Point], i: usize) -> [Point; 4] {
+    let (a, b) = (nodes[i], nodes[i + 1]);
+    let prev = nodes[i.saturating_sub(1)];
+    let next = nodes[(i + 2).min(nodes.len() - 1)];
+    let d = a.distance(b);
+    let tangent = |p: Point, q: Point, len: f64| {
+        let t = len / (3.0 * p.distance(q).max(1e-9));
+        ((q.x - p.x) * t, (q.y - p.y) * t)
+    };
+    let (u, v) = tangent(prev, b, if i == 0 { d } else { d.min(prev.distance(a)) });
+    let (s, t) = tangent(
+        a,
+        next,
+        if i + 2 == nodes.len() {
+            d
+        } else {
+            d.min(b.distance(next))
+        },
+    );
+    [a, a.offset(u, v), b.offset(-s, -t), b]
+}
+
+fn at([a, b, c, d]: [Point; 4], t: f64) -> Point {
+    let u = 1.0 - t;
+    let f = |a, b, c, d| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+    Point {
+        x: f(a.x, b.x, c.x, d.x),
+        y: f(a.y, b.y, c.y, d.y),
+    }
+}
+
+pub fn midpoints(nodes: &[Point]) -> impl Iterator<Item = Point> + '_ {
+    (0..nodes.len().saturating_sub(1)).map(|i| at(span(nodes, i), 0.5))
+}
+
+pub fn nearest_span(nodes: &[Point], p: Point) -> Option<(usize, Point, f64)> {
+    let mut best = None;
+    for i in 0..nodes.len().saturating_sub(1) {
+        let curve = span(nodes, i);
+        let steps = if nodes.len() == 2 {
+            1
+        } else {
+            (curve[0].distance(curve[3]).sqrt() * 2.0).clamp(16.0, 256.0) as usize
+        };
+        let mut a = curve[0];
+        for n in 1..=steps {
+            let b = at(curve, n as f64 / steps as f64);
+            let (x, y) = (b.x - a.x, b.y - a.y);
+            let t =
+                (((p.x - a.x) * x + (p.y - a.y) * y) / (x * x + y * y).max(1e-12)).clamp(0.0, 1.0);
+            let q = a.offset(x * t, y * t);
+            let d = q.distance(p);
+            if best.is_none_or(|(_, _, old)| d < old) {
+                best = Some((i, q, d));
+            }
+            a = b;
+        }
+    }
+    best
+}
+
+fn arrow_path(cr: &Context, nodes: &[Point], width: f64) {
+    if nodes.len() < 2 {
+        return;
+    }
+    cr.move_to(nodes[0].x, nodes[0].y);
+    for i in 0..nodes.len() - 1 {
+        let [_, a, b, c] = span(nodes, i);
+        cr.curve_to(a.x, a.y, b.x, b.y, c.x, c.y);
+    }
+    let end = nodes[nodes.len() - 1];
+    let Some(start) = nodes.iter().rev().find(|p| p.distance(end) > 1e-6) else {
+        return;
+    };
+    let angle = (end.y - start.y).atan2(end.x - start.x);
+    let length = (width * 4.0).max(10.0);
+    for offset in [-0.5, 0.5] {
+        cr.move_to(end.x, end.y);
+        cr.line_to(
+            end.x - length * (angle + offset).cos(),
+            end.y - length * (angle + offset).sin(),
+        );
+    }
+}
+
+// Keep bounds, hit testing and the exported curve on exactly the same path.
+fn measure() -> Option<Context> {
+    Context::new(cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None).ok()?).ok()
+}
+
 impl Mark {
     pub fn bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        let points: Vec<Point> = match &self.geometry {
-            Geometry::Pen(points) => points.clone(),
-            Geometry::Line(a, b)
-            | Geometry::Arrow(a, b)
-            | Geometry::Rectangle(a, b)
-            | Geometry::Ellipse(a, b) => vec![*a, *b],
-            Geometry::Text(origin, text) => vec![
-                *origin,
-                Point {
-                    x: origin.x + text.chars().count() as f64 * self.style.text_size * 0.65,
-                    y: origin.y - self.style.text_size,
-                },
-            ],
+        let pair;
+        let points: &[Point] = match &self.geometry {
+            Geometry::Pen(points) => points,
+            Geometry::Line(a, b) | Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
+                pair = [*a, *b];
+                &pair
+            }
+            Geometry::Arrow(nodes) => {
+                let cr = measure()?;
+                arrow_path(&cr, nodes, self.style.width);
+                return cr.path_extents().ok();
+            }
+            Geometry::Cutout(piece) => {
+                let [a, _, b, _] = piece.target.corners();
+                return Some((a.x, a.y, b.x, b.y));
+            }
+            Geometry::Text(origin, text) => {
+                let cr = measure()?;
+                cr.set_font_size(self.style.text_size);
+                let ext = cr.text_extents(text).ok()?;
+                let (x, y) = (origin.x + ext.x_bearing(), origin.y + ext.y_bearing());
+                return Some((x, y, x + ext.width(), y + ext.height()));
+            }
         };
         let first = *points.first()?;
         let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
@@ -59,24 +236,30 @@ impl Mark {
 
     pub fn handles(&self) -> Vec<Point> {
         match &self.geometry {
-            Geometry::Line(a, b)
-            | Geometry::Arrow(a, b)
-            | Geometry::Rectangle(a, b)
-            | Geometry::Ellipse(a, b) => vec![*a, *b],
+            Geometry::Line(a, b) | Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
+                vec![*a, *b]
+            }
+            Geometry::Arrow(nodes) => nodes.clone(),
+            Geometry::Cutout(piece) => piece.target.corners().to_vec(),
             _ => Vec::new(),
         }
     }
 
     pub fn move_handle(&mut self, index: usize, point: Point) {
         match &mut self.geometry {
-            Geometry::Line(a, b)
-            | Geometry::Arrow(a, b)
-            | Geometry::Rectangle(a, b)
-            | Geometry::Ellipse(a, b) => match index {
-                0 => *a = point,
-                1 => *b = point,
-                _ => {}
-            },
+            Geometry::Line(a, b) | Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
+                match index {
+                    0 => *a = point,
+                    1 => *b = point,
+                    _ => {}
+                }
+            }
+            Geometry::Arrow(nodes) => {
+                if let Some(node) = nodes.get_mut(index) {
+                    *node = point
+                }
+            }
+            Geometry::Cutout(piece) => piece.target = piece.target.resize(index, point),
             _ => {}
         }
     }
@@ -87,11 +270,15 @@ impl Mark {
             point.y += dy;
         }
         match &mut self.geometry {
-            Geometry::Pen(points) => points.iter_mut().for_each(|p| move_point(p, dx, dy)),
-            Geometry::Line(a, b)
-            | Geometry::Arrow(a, b)
-            | Geometry::Rectangle(a, b)
-            | Geometry::Ellipse(a, b) => {
+            Geometry::Arrow(nodes) => nodes.iter_mut().for_each(|p| move_point(p, dx, dy)),
+            Geometry::Cutout(piece) => {
+                piece.target.x += dx.round() as i32;
+                piece.target.y += dy.round() as i32;
+            }
+            Geometry::Pen(points) => Arc::make_mut(points)
+                .iter_mut()
+                .for_each(|p| move_point(p, dx, dy)),
+            Geometry::Line(a, b) | Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => {
                 move_point(a, dx, dy);
                 move_point(b, dx, dy);
             }
@@ -121,9 +308,14 @@ impl Mark {
                         .first()
                         .is_some_and(|p| (point.x - p.x).hypot(point.y - p.y) <= tolerance)
             }
-            Geometry::Line(a, b) | Geometry::Arrow(a, b) => {
-                distance_to_segment(point, *a, *b) <= tolerance
-            }
+            Geometry::Arrow(nodes) => measure().is_some_and(|cr| {
+                arrow_path(&cr, nodes, self.style.width);
+                cr.set_line_width(tolerance * 2.0);
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.in_stroke(point.x, point.y).unwrap_or(false)
+            }),
+            Geometry::Cutout(piece) => piece.target.contains(point),
+            Geometry::Line(a, b) => distance_to_segment(point, *a, *b) <= tolerance,
             Geometry::Rectangle(a, b) => {
                 let left = a.x.min(b.x);
                 let right = a.x.max(b.x);
@@ -153,14 +345,12 @@ impl Mark {
                 let y = (point.y - (a.y + b.y) / 2.0) / ry;
                 ((x.hypot(y) - 1.0) * rx.min(ry)).abs() <= tolerance
             }
-            Geometry::Text(origin, text) => {
-                // Refined with actual font metrics by the UI when available.
-                point.x >= origin.x - tolerance
-                    && point.x
-                        <= origin.x + text.chars().count() as f64 * self.style.text_size + tolerance
-                    && point.y >= origin.y - self.style.text_size - tolerance
-                    && point.y <= origin.y + tolerance
-            }
+            Geometry::Text(..) => self.bounds().is_some_and(|(l, t, r, b)| {
+                point.x >= l - tolerance
+                    && point.x <= r + tolerance
+                    && point.y >= t - tolerance
+                    && point.y <= b + tolerance
+            }),
         }
     }
 
@@ -185,23 +375,16 @@ impl Mark {
                     cr.stroke()?;
                 }
             }
-            Geometry::Line(start, end) | Geometry::Arrow(start, end) => {
+            Geometry::Line(start, end) => {
                 cr.move_to(start.x, start.y);
                 cr.line_to(end.x, end.y);
                 cr.stroke()?;
-                if matches!(self.geometry, Geometry::Arrow(..)) {
-                    let angle = (end.y - start.y).atan2(end.x - start.x);
-                    let length = (self.style.width * 4.0).max(10.0);
-                    for offset in [-0.5, 0.5] {
-                        cr.move_to(end.x, end.y);
-                        cr.line_to(
-                            end.x - length * (angle + offset).cos(),
-                            end.y - length * (angle + offset).sin(),
-                        );
-                    }
-                    cr.stroke()?;
-                }
             }
+            Geometry::Arrow(nodes) => {
+                arrow_path(cr, nodes, self.style.width);
+                cr.stroke()?;
+            }
+            Geometry::Cutout(_) => {} // Composited in the image layer.
             Geometry::Rectangle(a, b) => {
                 cr.rectangle(
                     a.x.min(b.x),
@@ -243,7 +426,7 @@ mod tests {
         let start = Point { x: 3.0, y: 8.0 };
         let end = Point { x: 21.0, y: 30.0 };
         let mut mark = Mark {
-            geometry: Geometry::Arrow(start, end),
+            geometry: Geometry::Arrow(vec![start, end]),
             style: Style {
                 color: (1.0, 0.0, 0.0, 1.0),
                 width: 2.0,

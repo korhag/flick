@@ -1,0 +1,556 @@
+use super::*;
+use crate::annotation::Rgba;
+
+pub(super) struct Controls {
+    pub work: gtk::Box,
+    pub area: gtk::DrawingArea,
+    pub entry: gtk::Entry,
+    pub menu: gtk::Popover,
+    tools: Vec<(Tool, gtk::ToggleButton)>,
+    undo: gtk::Button,
+    redo: gtk::Button,
+    fit: gtk::Button,
+    save: gtk::Button,
+    save_as: gtk::Button,
+    overwrite: gtk::Button,
+    copy: gtk::Button,
+    cancel: gtk::Button,
+    color: gtk::ColorDialogButton,
+    width: gtk::SpinButton,
+    text_size: gtk::SpinButton,
+    line: gtk::Box,
+    font: gtk::Box,
+    snap: gtk::CheckButton,
+    duplicate: gtk::Button,
+    delete: gtk::Button,
+    cycle: gtk::Button,
+    fill: gtk::Button,
+    clear: gtk::Button,
+    automatic: gtk::Button,
+    bar: gtk::Box,
+    options: gtk::ScrolledWindow,
+    entry_row: gtk::Box,
+    apply: gtk::Button,
+    dismiss: gtk::Button,
+    prompt: gtk::Box,
+    question: gtk::Label,
+    keep: gtk::Button,
+    confirm: gtk::Button,
+    status: gtk::Label,
+}
+
+fn row() -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Horizontal, 6)
+}
+fn margins(widget: &impl IsA<gtk::Widget>) {
+    widget.set_margin_start(10);
+    widget.set_margin_end(10);
+    widget.set_margin_top(5);
+    widget.set_margin_bottom(5);
+}
+fn button(text: &str, hint: &str) -> gtk::Button {
+    let btn = gtk::Button::with_label(text);
+    btn.set_focus_on_click(false);
+    btn.set_tooltip_text(Some(hint));
+    btn
+}
+fn scroller(child: &gtk::Box) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .child(child)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .hexpand(true)
+        .build()
+}
+
+impl Controls {
+    pub fn new(root: &gtk::Box, has_file: bool, can_overwrite: bool) -> Self {
+        let work = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let bar = row();
+        margins(&bar);
+        let tools_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        let mut tools = Vec::new();
+        let mut labels = Vec::new();
+        let mut first = None;
+        for (tool, name, key) in TOOLS {
+            let (b, label) = icons::button(tool, name, key);
+            if let Some(head) = &first {
+                b.set_group(Some(head));
+            } else {
+                first = Some(b.clone());
+            }
+            label.set_visible(false);
+            labels.push((tool, label));
+            tools_row.append(&b);
+            tools.push((tool, b));
+        }
+        let undo = button("Undo", "Undo (Ctrl+Z)");
+        let redo = button("Redo", "Redo (Ctrl+Y)");
+        let cancel = button("Cancel", "Return to the viewer (Esc)");
+        let save = if has_file {
+            button(
+                "Save Copy",
+                "Save a new numbered PNG beside the original (Ctrl+S)",
+            )
+        } else {
+            button("Save As…", "Choose a new PNG filename (Ctrl+S)")
+        };
+        save.add_css_class("suggested-action");
+        let save_as = button("Save As…", "Choose a new PNG filename (Ctrl+Shift+S)");
+        let overwrite = button(
+            "Overwrite Original…",
+            "Replace the original after confirmation",
+        );
+        overwrite.set_visible(can_overwrite);
+        let menu = gtk::Popover::new();
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        choices.append(&save_as);
+        choices.append(&overwrite);
+        menu.set_child(Some(&choices));
+        let more = gtk::MenuButton::builder()
+            .popover(&menu)
+            .tooltip_text("More save options")
+            .visible(has_file)
+            .build();
+        let saves = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        saves.add_css_class("linked");
+        saves.append(&save);
+        saves.append(&more);
+        let history = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        history.add_css_class("linked");
+        history.append(&undo);
+        history.append(&redo);
+        bar.append(&scroller(&tools_row));
+        bar.append(&history);
+        bar.append(&cancel);
+        bar.append(&saves);
+        let controls = row();
+        margins(&controls);
+        let fit = button("Fit", "Fit image to window (Ctrl+0)");
+        let copy = button("Copy Image", "Copy the full edited image (Ctrl+Shift+C)");
+        controls.append(&fit);
+        controls.append(&copy);
+        controls.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        let color = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
+        color.set_tooltip_text(Some("Annotation color"));
+        let width = gtk::SpinButton::with_range(1., 100., 1.);
+        let text_size = gtk::SpinButton::with_range(6., 300., 1.);
+        let line = row();
+        line.append(&gtk::Label::new(Some("Width")));
+        line.append(&width);
+        let font = row();
+        font.append(&gtk::Label::new(Some("Size")));
+        font.append(&text_size);
+        let snap = gtk::CheckButton::with_label("Snap");
+        snap.set_active(true);
+        let cycle = button("Next boundary", "Cycle through nested panels and buttons");
+        let duplicate = button("Duplicate", "Duplicate selection (Ctrl+D)");
+        let delete = button("Delete", "Delete selected item (Del)");
+        let fill = button(
+            "Pick fill",
+            "Pick a color from the image for the original location",
+        );
+        let clear = button("Transparent", "Make the original location transparent");
+        let automatic = button("Auto fill", "Restore sampled background");
+        controls.append(&color);
+        controls.append(&line);
+        controls.append(&font);
+        controls.append(&snap);
+        for b in [&cycle, &duplicate, &delete, &fill, &automatic, &clear] {
+            controls.append(b);
+        }
+        let options = scroller(&controls);
+        let entry_row = row();
+        margins(&entry_row);
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Enter text…")
+            .hexpand(true)
+            .build();
+        let apply = button("Apply text", "Apply (Enter)");
+        apply.add_css_class("suggested-action");
+        let dismiss = button("Cancel", "Cancel text editing (Esc)");
+        entry_row.append(&entry);
+        entry_row.append(&dismiss);
+        entry_row.append(&apply);
+        let prompt = row();
+        margins(&prompt);
+        let question = gtk::Label::new(None);
+        question.set_wrap(true);
+        question.set_hexpand(true);
+        question.set_xalign(0.);
+        let keep = button("Keep Editing", "Return to the editor (Esc)");
+        let confirm = button("Discard", "Confirm");
+        confirm.add_css_class("destructive-action");
+        prompt.append(&question);
+        prompt.append(&keep);
+        prompt.append(&confirm);
+        let area = gtk::DrawingArea::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .focusable(true)
+            .build();
+        area.connect_resize(move |_, width, _| {
+            for (tool, label) in &labels {
+                label.set_visible(
+                    width >= 1160
+                        || (width >= 875
+                            && matches!(
+                                tool,
+                                Tool::Move | Tool::Select | Tool::Arrow | Tool::Text
+                            )),
+                );
+            }
+        });
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.set_width_chars(12);
+        status.add_css_class("dim-label");
+        margins(&status);
+        work.append(&bar);
+        work.append(&options);
+        work.append(&entry_row);
+        work.append(&prompt);
+        work.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        work.append(&area);
+        root.append(&work);
+        root.append(&status);
+        Self {
+            work,
+            area,
+            entry,
+            menu,
+            tools,
+            undo,
+            redo,
+            fit,
+            save,
+            save_as,
+            overwrite,
+            copy,
+            cancel,
+            color,
+            width,
+            text_size,
+            line,
+            font,
+            snap,
+            duplicate,
+            delete,
+            cycle,
+            fill,
+            clear,
+            automatic,
+            bar,
+            options,
+            entry_row,
+            apply,
+            dismiss,
+            prompt,
+            question,
+            keep,
+            confirm,
+            status,
+        }
+    }
+}
+
+fn as_color(c: Rgba) -> gdk::RGBA {
+    gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32)
+}
+
+impl Editor {
+    pub(super) fn hint(&self, text: &str) {
+        self.ui.status.set_label(text);
+        self.ui.status.set_tooltip_text(Some(text));
+    }
+    pub(super) fn refresh(&self) {
+        let ui = &self.ui;
+        if self.syncing.replace(true) {
+            return;
+        }
+        let blocked = self.prompt.get().is_some();
+        // Disabling the canvas can synchronously cancel a GTK drag. Do this
+        // before borrowing the document for toolbar and hint updates.
+        ui.area.set_sensitive(!blocked && self.text.get().is_none());
+        let d = self.draft.borrow();
+        let current = d.doc.current();
+        let cut = matches!(current.map(|m| &m.geometry), Some(Geometry::Cutout(_)));
+        let repair =
+            matches!(current.map(|m|&m.geometry),Some(Geometry::Cutout(c)) if c.repair.is_some());
+        let text = self.text.get().is_some()
+            || d.tool == Tool::Text
+            || matches!(current.map(|m| &m.geometry), Some(Geometry::Text(..)));
+        let styled = (!cut && current.is_some())
+            || !matches!(d.tool, Tool::Move | Tool::Select | Tool::Eyedropper);
+        ui.prompt.set_visible(blocked);
+        ui.bar.set_sensitive(!blocked && self.text.get().is_none());
+        ui.options
+            .set_visible(!blocked && self.text.get().is_none());
+        ui.entry_row
+            .set_visible(!blocked && self.text.get().is_some());
+        for (tool, button) in &ui.tools {
+            button.set_active(*tool == d.tool);
+        }
+        ui.undo.set_sensitive(d.doc.can_undo());
+        ui.redo.set_sensitive(d.doc.can_redo());
+        ui.color.set_visible(styled);
+        ui.line.set_visible(styled && !text);
+        ui.font.set_visible(text);
+        let style = if !cut {
+            current.map(|m| &m.style).unwrap_or(&d.style)
+        } else {
+            &d.style
+        };
+        ui.color.set_rgba(&as_color(style.color));
+        ui.width.set_value(style.width);
+        ui.text_size.set_value(style.text_size);
+        ui.cycle
+            .set_visible(d.crop.is_some() && d.candidates.len() > 1);
+        ui.snap
+            .set_visible(cut || d.crop.is_some() || d.tool == Tool::Move);
+        ui.duplicate
+            .set_visible(current.is_some() || d.crop.is_some());
+        ui.delete.set_visible(current.is_some());
+        ui.delete.set_label(if d.doc.node.is_some() {
+            "Delete bend"
+        } else {
+            "Delete"
+        });
+        for b in [&ui.fill, &ui.clear, &ui.automatic] {
+            b.set_visible(repair);
+        }
+        ui.area.set_cursor_from_name(Some(if d.space {
+            "grab"
+        } else if d.crop.is_some() {
+            "move"
+        } else {
+            match d.tool {
+                Tool::Select => "default",
+                Tool::Text => "text",
+                _ => "crosshair",
+            }
+        }));
+        let tip = if self.busy.get() {
+            None
+        } else if blocked {
+            Some("Esc to keep editing")
+        } else if self.text.get().is_some() {
+            Some("Enter to apply text   ·   Esc to cancel")
+        } else if d.fill_picker {
+            Some("Click the background color to fill the original location")
+        } else if d.crop.is_some() {
+            Some(
+                "Drag to move   ·   Drag corners to adjust the selection   ·   Ctrl+D to duplicate",
+            )
+        } else if d.tool == Tool::Move {
+            Some(if self.detecting.get() {
+                "Finding interface boundaries…   Click a control or drag to select manually."
+            } else {
+                "Click a button or panel to select it, or drag a rectangle."
+            })
+        } else if cut {
+            Some("Drag to move or resize   ·   Arrow keys to nudge   ·   Shift for 10 pixels")
+        } else if matches!(current.map(|m| &m.geometry), Some(Geometry::Arrow(_))) {
+            Some("Drag a blue dot to bend   ·   Double-click the arrow to add a point   ·   Delete removes a selected bend")
+        } else if d.tool == Tool::Text {
+            Some("Click to place text")
+        } else if text {
+            Some("Double-click to edit text   ·   Drag to reposition")
+        } else {
+            Some("V  Select     M  Move UI     P  Pen     A  Arrow     T  Text     ·     Space + drag to pan     ·     Ctrl + scroll to zoom")
+        };
+        if let Some(text) = tip {
+            self.hint(text);
+        }
+        self.syncing.set(false);
+        ui.area.queue_draw();
+    }
+
+    pub(super) fn show_prompt(&self, prompt: Prompt) {
+        self.prompt.set(Some(prompt));
+        let (question,confirm)=match prompt {
+            Prompt::Discard(_)=>("Discard unsaved annotations?","Discard"),
+            Prompt::Overwrite=>("Overwrite the original? Edits will be flattened and metadata such as EXIF may be lost.","Overwrite"),
+        };
+        self.ui.question.set_label(question);
+        self.ui.confirm.set_label(confirm);
+        self.refresh();
+        self.ui.keep.grab_focus();
+    }
+    pub(super) fn dismiss_prompt(&self) {
+        self.prompt.take();
+        self.refresh();
+        if self.text.get().is_some() {
+            self.ui.entry.grab_focus();
+        } else {
+            self.ui.area.grab_focus();
+        }
+    }
+    pub(super) fn edit_text(&self, origin: Point, value: Option<String>) {
+        self.text.set(Some((origin, value.is_some())));
+        self.ui.entry.set_text(value.as_deref().unwrap_or(""));
+        self.refresh();
+        self.ui.entry.grab_focus();
+        self.ui.entry.select_region(0, -1);
+    }
+    pub(super) fn finish_text(&self, apply: bool) {
+        let Some((origin, existing)) = self.text.get() else {
+            return;
+        };
+        if apply {
+            let value = self.ui.entry.text().to_string();
+            if value.trim().is_empty() {
+                self.hint("Enter text or press Esc to cancel.");
+                return;
+            }
+            self.draft.borrow_mut().place_text(origin, value, existing);
+        }
+        self.text.take();
+        self.ui.entry.set_text("");
+        self.refresh();
+        self.ui.area.grab_focus();
+    }
+    fn style(&self, edit: impl Fn(&mut Style)) {
+        if self.syncing.get() || self.draft.borrow().busy() {
+            return;
+        }
+        {
+            let mut d = self.draft.borrow_mut();
+            edit(&mut d.style);
+            d.doc.edit(|m| edit(&mut m.style));
+        }
+        self.refresh();
+    }
+    fn set_repair(&self, fill: Option<Repair>) {
+        {
+            let mut d = self.draft.borrow_mut();
+            let Some(Mark {
+                geometry: Geometry::Cutout(c),
+                ..
+            }) = d.doc.current()
+            else {
+                return;
+            };
+            let fill = fill.unwrap_or_else(|| d.image.repair(c.source));
+            d.doc.edit(|m| {
+                if let Geometry::Cutout(c) = &mut m.geometry {
+                    c.repair = Some(fill);
+                }
+            });
+            d.tool = Tool::Select;
+            d.fill_picker = false;
+        }
+        self.refresh();
+    }
+    pub(super) fn wire_controls(self: &Rc<Self>) {
+        let ui = &self.ui;
+        for &(tool, ref button) in &ui.tools {
+            button.connect_clicked(glib::clone!(
+                #[weak(rename_to=e)]
+                self,
+                move |_| {
+                    if !e.syncing.get() {
+                        e.tool(tool);
+                    }
+                }
+            ));
+        }
+        ui.color.connect_rgba_notify(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| {
+                let c = b.rgba();
+                e.style(|s| {
+                    s.color = (
+                        c.red() as f64,
+                        c.green() as f64,
+                        c.blue() as f64,
+                        c.alpha() as f64,
+                    )
+                });
+            }
+        ));
+        ui.width.connect_value_changed(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| e.style(|s| s.width = b.value())
+        ));
+        ui.text_size.connect_value_changed(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| e.style(|s| s.text_size = b.value())
+        ));
+        ui.snap.connect_toggled(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| {
+                e.draft.borrow_mut().snap = b.is_active();
+            }
+        ));
+        ui.entry.connect_activate(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |_| e.finish_text(true)
+        ));
+        macro_rules! clicked {
+            ($field:ident,$e:ident,$action:expr) => {
+                ui.$field.connect_clicked(glib::clone!(
+                    #[weak(rename_to=$e)]
+                    self,
+                    move |_| {
+                        $action;
+                    }
+                ));
+            };
+        }
+        clicked!(cancel, e, e.request_exit(false));
+        clicked!(undo, e, e.history(false));
+        clicked!(redo, e, e.history(true));
+        clicked!(fit, e, e.modify(Draft::fit));
+        clicked!(cycle, e, e.modify(Draft::cycle));
+        clicked!(duplicate, e, e.modify(Draft::duplicate));
+        clicked!(delete, e, e.modify(|d| d.doc.delete()));
+        clicked!(
+            fill,
+            e,
+            e.modify(|d| {
+                d.tool = Tool::Eyedropper;
+                d.fill_picker = true;
+            })
+        );
+        clicked!(automatic, e, e.set_repair(None));
+        clicked!(
+            clear,
+            e,
+            e.set_repair(Some(Repair::Solid((0., 0., 0., 0.))))
+        );
+        clicked!(apply, e, e.finish_text(true));
+        clicked!(dismiss, e, e.finish_text(false));
+        clicked!(keep, e, e.dismiss_prompt());
+        clicked!(confirm, e, {
+            match e.prompt.take() {
+                Some(Prompt::Discard(close)) => {
+                    if let Some(s) = e.session.upgrade() {
+                        s.finish(None, close);
+                    }
+                }
+                Some(Prompt::Overwrite) => {
+                    e.refresh();
+                    e.export(Job::Overwrite);
+                }
+                None => {}
+            }
+        });
+        clicked!(save, e, e.export(Job::Quick));
+        clicked!(copy, e, e.export(Job::Clipboard));
+        clicked!(overwrite, e, {
+            e.ui.menu.popdown();
+            e.show_prompt(Prompt::Overwrite);
+        });
+        clicked!(save_as, e, {
+            e.ui.menu.popdown();
+            e.save_as();
+        });
+    }
+}

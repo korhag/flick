@@ -37,7 +37,7 @@ fn read_u32(data: &[u8], at: usize, little: bool) -> Option<u32> {
     })
 }
 
-fn tiff_orientation(tiff: &[u8]) -> Result<Option<u16>, String> {
+pub(crate) fn tiff_orientation(tiff: &[u8]) -> Result<Option<u16>, String> {
     let little = match tiff.get(..2) {
         Some(b"II") => true,
         Some(b"MM") => false,
@@ -402,13 +402,21 @@ mod tests {
             chunk[34..].copy_from_slice(&crc.to_be_bytes());
             let mut input = png.clone();
             input.splice(33..33, chunk);
-            let displayed = decode(&input).apply_embedded_orientation().unwrap();
+            let displayed = crate::png::oriented(decode(&input), &input);
+            // Some Windows PNG loaders ignore eXIf. Verify against an
+            // explicit orientation, independent of the installed loader.
+            let reference = decode(&png);
+            reference.set_option("orientation", &orientation.to_string());
+            let reference = reference.apply_embedded_orientation().unwrap();
+            assert_eq!(displayed.width(), reference.width());
+            assert_eq!(displayed.height(), reference.height());
             for (turns, angle) in [
                 (1, gdk_pixbuf::PixbufRotation::Clockwise),
                 (2, gdk_pixbuf::PixbufRotation::Upsidedown),
                 (3, gdk_pixbuf::PixbufRotation::Counterclockwise),
             ] {
-                let expected = displayed.rotate_simple(angle).unwrap();
+                let expected = reference.rotate_simple(angle).unwrap();
+                let preview = displayed.rotate_simple(angle).unwrap();
                 let actual = decode(&rotate(&input, turns).unwrap());
                 assert_eq!(
                     (actual.width(), actual.height()),
@@ -417,11 +425,19 @@ mod tests {
                 );
                 let a = actual.read_pixel_bytes();
                 let b = expected.read_pixel_bytes();
+                let c = preview.read_pixel_bytes();
                 for y in 0..actual.height() as usize {
                     for x in 0..actual.width() as usize {
                         let ai = y * actual.rowstride() as usize + x * actual.n_channels() as usize;
                         let bi =
                             y * expected.rowstride() as usize + x * expected.n_channels() as usize;
+                        let ci =
+                            y * preview.rowstride() as usize + x * preview.n_channels() as usize;
+                        assert_eq!(
+                            &c[ci..ci + 3],
+                            &b[bi..bi + 3],
+                            "display orientation {orientation}"
+                        );
                         assert_eq!(
                             &a[ai..ai + 3],
                             &b[bi..bi + 3],

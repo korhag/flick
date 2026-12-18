@@ -420,7 +420,7 @@ fn decode_pixels(
             "Image decoder returned no image",
         )
     })?;
-    let image = image.apply_embedded_orientation().unwrap_or(image);
+    let image = crate::png::oriented(image, &frame);
     Ok(DecodedPixels {
         bytes: image.read_pixel_bytes(),
         width: image.width(),
@@ -447,11 +447,13 @@ fn decode_pixels_regular(
         }
     });
     let result = (|| {
+        let mut orientation = crate::png::OrientationProbe::default();
         loop {
             let chunk = stream.read_bytes(64 * 1024, Some(&cancel))?;
             if chunk.is_empty() {
                 break;
             }
+            orientation.push(&chunk);
             loader.write(&chunk)?;
         }
         if cancel.is_cancelled() {
@@ -473,7 +475,7 @@ fn decode_pixels_regular(
                 "Image decoder returned no image",
             )
         })?;
-        let image = image.apply_embedded_orientation().unwrap_or(image);
+        let image = orientation.apply(image);
         Ok(DecodedPixels {
             bytes: image.read_pixel_bytes(),
             width: image.width(),

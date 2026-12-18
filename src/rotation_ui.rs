@@ -32,7 +32,7 @@ fn decode_preview(data: &[u8]) -> Result<PreviewPixels, String> {
     loader.write(data).map_err(|error| error.to_string())?;
     loader.close().map_err(|error| error.to_string())?;
     let image = loader.pixbuf().ok_or("Image decoder produced no preview")?;
-    let image = image.apply_embedded_orientation().unwrap_or(image);
+    let image = crate::png::oriented(image, data);
     Ok(PreviewPixels {
         data: image.read_pixel_bytes().as_ref().to_vec(),
         width: image.width(),
@@ -322,7 +322,8 @@ pub fn selected_files(state: &State) -> Vec<gio::File> {
         .images
         .iter()
         .enumerate()
-        .filter_map(|(index, file)| selection.is_selected(index as u32).then(|| file.clone()))
+        .filter(|(index, _)| selection.is_selected(*index as u32))
+        .map(|(_, file)| file.clone())
         .collect()
 }
 
