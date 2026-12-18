@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.49] - 2026-12-18
+
+### Added
+
+- Update Flick from the Windows welcome screen without opening a file first. When a newer local build is ready, choose **Update to v… & Restart** to use it now and on future launches.
+
+### Changed
+
+- The welcome screen and viewer check for updates every two seconds. You can still paste immediately with Ctrl+V, and Flick waits for pending pastes and unsaved edits before allowing a restart.
+
 ## [0.1.48] - 2026-12-18
 
 ### Added

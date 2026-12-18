@@ -948,9 +948,8 @@ fn version_label() -> gtk::Label {
 
 fn build_status(
     window: &gtk::ApplicationWindow,
-    rotation: &Rc<rotation_ui::RotationUi>,
-    rebuilding: &Rc<Cell<bool>>,
-    #[cfg(unix)] relaunch: &Relaunch,
+    rotation: Option<&Rc<rotation_ui::RotationUi>>,
+    windows: &Windows,
 ) -> gtk::Box {
     let status = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     status.set_margin_end(8);
@@ -958,14 +957,19 @@ fn build_status(
     status.append(&version_label());
 
     #[cfg(unix)]
+    let Some(rotation) = rotation
+    else {
+        return status;
+    };
+    #[cfg(unix)]
     if let Some(available) = update::Update::available() {
         let button = gtk::Button::with_label(&format!("Rebuild v{}", available.version));
         button.set_tooltip_text(Some("Build the newer local version and restart Flick"));
         let window = window.downgrade();
         let state = rotation.state.clone();
         let rotation = rotation.clone();
-        let rebuilding = rebuilding.clone();
-        let relaunch = relaunch.clone();
+        let rebuilding = windows.rebuilding.clone();
+        let relaunch = windows.restart_request.clone();
         button.connect_clicked(move |button| {
             if rebuilding.get() {
                 return;
@@ -1042,14 +1046,31 @@ fn build_status(
         status.append(&button);
     }
     #[cfg(windows)]
-    status.append(&windows_update_button(window, rotation, rebuilding));
+    status.append(&windows_update_button(
+        window,
+        rotation.cloned(),
+        &windows.rebuilding,
+    ));
     status
+}
+
+#[cfg(windows)]
+fn update_blocked(
+    window: &gtk::ApplicationWindow,
+    viewer: Option<&rotation_ui::RotationUi>,
+) -> bool {
+    // Paste is disabled while the clipboard is being read, even on the welcome screen.
+    !window.is_action_enabled("paste-image")
+        || window
+            .application()
+            .is_none_or(|app| app.windows().len() > 1)
+        || viewer.is_some_and(|ui| ui.busy.get() || ui.state.borrow().editing())
 }
 
 #[cfg(windows)]
 fn windows_update_button(
     window: &gtk::ApplicationWindow,
-    rotation: &Rc<rotation_ui::RotationUi>,
+    viewer: Option<Rc<rotation_ui::RotationUi>>,
     updating: &Rc<Cell<bool>>,
 ) -> gtk::Button {
     use flick::windows_update::Update;
@@ -1058,7 +1079,7 @@ fn windows_update_button(
         let update = Update::available();
         button.set_visible(update.is_some());
         if let Some(update) = update {
-            button.set_label(&format!("Update to v{}", update.version()));
+            button.set_label(&format!("Update to v{} & Restart", update.version()));
         }
     }
 
@@ -1084,7 +1105,6 @@ fn windows_update_button(
     }
     {
         let window = window.downgrade();
-        let rotation = rotation.clone();
         let updating = updating.clone();
         button.connect_clicked(move |button| {
             if updating.get() {
@@ -1100,10 +1120,10 @@ fn windows_update_button(
             let Some(app) = window.application() else {
                 return;
             };
-            if rotation.busy.get() || rotation.state.borrow().editing() || app.windows().len() > 1 {
+            if update_blocked(&window, viewer.as_deref()) {
                 gtk::AlertDialog::builder()
                     .message("Finish editing before updating")
-                    .detail("Apply or discard pending changes and close the other Flick windows.")
+                    .detail("Save any pasted images, finish pending edits and close other Flick windows.")
                     .build()
                     .show(Some(&window));
                 return;
@@ -1112,20 +1132,17 @@ fn windows_update_button(
             button.set_sensitive(false);
             button.set_label("Checking Build…");
             window.set_sensitive(false);
-            let (button, rotation, updating) = (button.clone(), rotation.clone(), updating.clone());
+            let (button, viewer, updating) = (button.clone(), viewer.clone(), updating.clone());
             let hold = app.hold();
             glib::MainContext::default().spawn_local(async move {
-                let busy = || {
-                    rotation.busy.get()
-                        || rotation.state.borrow().editing()
-                        || app.windows().len() > 1
-                };
                 let result = match gio::spawn_blocking(move || update.prepare()).await {
-                    Ok(Ok(prepared)) if !busy() && window.is_visible() => {
-                        let uri = {
-                            let state = rotation.state.borrow();
+                    Ok(Ok(prepared))
+                        if window.is_visible() && !update_blocked(&window, viewer.as_deref()) =>
+                    {
+                        let uri = viewer.as_ref().and_then(|ui| {
+                            let state = ui.state.borrow();
                             state.images.get(state.current).map(gio::File::uri)
-                        };
+                        });
                         prepared
                             .start(uri.as_deref())
                             .map_err(|error| error.to_string())
@@ -1147,7 +1164,9 @@ fn windows_update_button(
                         .build()
                         .show(Some(&window));
                 } else {
-                    stop_slideshow(&rotation.state);
+                    if let Some(ui) = viewer {
+                        stop_slideshow(&ui.state);
+                    }
                     app.quit();
                 }
                 drop(hold);
@@ -1248,8 +1267,9 @@ impl Windows {
             .default_height(700)
             .build();
         let windows = self.clone();
-        let empty = Cell::new(source.is_none());
-        clipboard::connect(&window, source.is_none(), move |window, image| {
+        let welcome = source.is_none().then(|| build_status(&window, None, self));
+        let empty = Cell::new(welcome.is_some());
+        clipboard::connect(&window, welcome, move |window, image| {
             if windows.rebuilding.get() {
                 return;
             }
@@ -2147,13 +2167,7 @@ impl Windows {
                 annotate.emit_clicked();
             });
         }
-        let status = build_status(
-            &window,
-            &rotation_ui,
-            &rebuilding,
-            #[cfg(unix)]
-            &self.restart_request,
-        );
+        let status = build_status(&window, Some(&rotation_ui), self);
         let toggle = gtk::ToggleButton::with_label("Thumbnails");
         toggle.set_tooltip_text(Some("Show or hide thumbnails (Ctrl+T)"));
         toggle.set_active(initial_visible);

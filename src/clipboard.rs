@@ -1,4 +1,4 @@
-use crate::{is_image, version_label, Source};
+use crate::{is_image, Source};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::rc::Rc;
@@ -101,7 +101,7 @@ pub fn save(
 
 pub fn connect(
     window: &gtk::ApplicationWindow,
-    empty: bool,
+    welcome_status: Option<gtk::Box>,
     open: impl Fn(&gtk::ApplicationWindow, Source) + 'static,
 ) {
     let open = Rc::new(open);
@@ -154,13 +154,16 @@ pub fn connect(
     });
     window.add_controller(keys);
 
-    if empty {
-        welcome(window, move |window, file| open(window, Source::File(file)));
+    if let Some(status) = welcome_status {
+        welcome(window, &status, move |window, file| {
+            open(window, Source::File(file))
+        });
     }
 }
 
 fn welcome(
     window: &gtk::ApplicationWindow,
+    status: &gtk::Box,
     open: impl Fn(&gtk::ApplicationWindow, gio::File) + 'static,
 ) {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -196,11 +199,8 @@ fn welcome(
     }
     center.append(&buttons);
     page.append(&center);
-    let version = version_label();
-    version.set_halign(gtk::Align::End);
-    version.set_margin_end(8);
-    version.set_margin_bottom(8);
-    page.append(&version);
+    status.set_margin_bottom(8);
+    page.append(status);
     window.set_child(Some(&page));
 
     let open = Rc::new(open);
@@ -256,13 +256,48 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
-        let window = gtk::ApplicationWindow::new(&app);
-        connect(&window, true, |_, _| unreachable!());
+        let windows = crate::Windows::default();
+        windows.open(&app, None);
+        let window = app.windows()[0]
+            .clone()
+            .downcast::<gtk::ApplicationWindow>()
+            .unwrap();
         let welcome = labels(window.upcast_ref());
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         assert!(welcome.contains(&version));
+        assert!(welcome.contains(&"Open File…".to_owned()));
         assert!(welcome.contains(&"Paste Image".to_owned()));
+        assert!(welcome.contains(&"Ctrl+O".to_owned()));
+        assert!(welcome.contains(&"Ctrl+V".to_owned()));
         assert!(window.has_action("paste-image"));
+        #[cfg(windows)]
+        {
+            let update = window
+                .child()
+                .and_then(|page| page.last_child())
+                .and_then(|footer| footer.last_child())
+                .and_downcast::<gtk::Button>()
+                .expect("welcome footer has an update button");
+            assert!(!update.get_visible());
+            // If a build disappears before the click, return to the welcome screen.
+            update.set_visible(true);
+            update.emit_clicked();
+            assert!(!update.get_visible());
+            assert!(!windows.rebuilding.get());
+            assert!(!crate::update_blocked(&window, None));
+            let paste = window
+                .lookup_action("paste-image")
+                .unwrap()
+                .downcast::<gio::SimpleAction>()
+                .unwrap();
+            paste.set_enabled(false);
+            assert!(crate::update_blocked(&window, None));
+            paste.set_enabled(true);
+            let other = gtk::ApplicationWindow::new(&app);
+            assert!(crate::update_blocked(&window, None));
+            other.destroy();
+            assert!(!crate::update_blocked(&window, None));
+        }
         let ctrl = gdk::ModifierType::CONTROL_MASK;
         assert!(shortcut(gdk::Key::v, ctrl, 'v'));
         assert!(shortcut(
@@ -295,9 +330,10 @@ mod tests {
             &[255, 0, 0, 128, 0, 0, 255, 255]
         );
 
-        crate::Windows::default().viewer(window.clone(), source);
+        windows.viewer(window.clone(), source);
         let viewer = labels(window.upcast_ref());
         assert!(viewer.contains(&version));
+        assert!(!viewer.contains(&"Open File…".to_owned()));
         assert!(viewer.contains(&"Clipboard image  ·  2 × 1".to_owned()));
         assert!(viewer.contains(&"Save As…".to_owned()));
         assert!(!viewer.contains(&"Browse".to_owned()));
