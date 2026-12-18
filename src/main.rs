@@ -957,17 +957,11 @@ fn build_status(
     status.append(&version_label());
 
     #[cfg(unix)]
-    let Some(rotation) = rotation
-    else {
-        return status;
-    };
-    #[cfg(unix)]
     if let Some(available) = update::Update::available() {
         let button = gtk::Button::with_label(&format!("Rebuild v{}", available.version));
         button.set_tooltip_text(Some("Build the newer local version and restart Flick"));
         let window = window.downgrade();
-        let state = rotation.state.clone();
-        let rotation = rotation.clone();
+        let rotation = rotation.cloned();
         let rebuilding = windows.rebuilding.clone();
         let relaunch = windows.restart_request.clone();
         button.connect_clicked(move |button| {
@@ -985,7 +979,7 @@ fn build_status(
             let Some(app) = window.application() else {
                 return;
             };
-            if rotation.busy.get() || state.borrow().editing() || app.windows().len() > 1 {
+            if rotation.as_ref().is_some_and(|rotation| rotation.busy.get() || rotation.state.borrow().editing()) || app.windows().len() > 1 {
                 gtk::AlertDialog::builder()
                     .message("Finish editing before rebuilding")
                     .detail("Apply or discard pending rotations and close other Flick windows, including annotation drafts, before restarting.")
@@ -999,7 +993,6 @@ fn build_status(
             let original_label = button.label();
             button.set_label("Building…");
             let button = button.clone();
-            let state = state.clone();
             let rebuilding = rebuilding.clone();
             let relaunch = relaunch.clone();
             let rotation = rotation.clone();
@@ -1010,7 +1003,7 @@ fn build_status(
                 window.set_sensitive(true);
                 match result {
                     Ok(Ok(executable)) => {
-                        if rotation.busy.get() || state.borrow().editing() || app.windows().len() > 1 {
+                        if rotation.as_ref().is_some_and(|rotation| rotation.busy.get() || rotation.state.borrow().editing()) || app.windows().len() > 1 {
                             gtk::AlertDialog::builder()
                                 .message("Flick was rebuilt")
                                 .detail("Finish editing and restart Flick to use the new build.")
@@ -1021,8 +1014,10 @@ fn build_status(
                             drop(hold);
                             return;
                         }
-                        let state = state.borrow();
-                        let uri = state.images.get(state.current).map(gio::File::uri);
+                        let uri = rotation.as_ref().and_then(|rotation| {
+                            let state = rotation.state.borrow();
+                            state.images.get(state.current).map(gio::File::uri)
+                        });
                         relaunch.replace(Some((executable, uri)));
                         app.quit();
                     }

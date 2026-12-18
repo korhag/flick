@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.51] - 2026-12-18
+
+### Fixed
+
+- Check for newer local builds on the Linux welcome screen whenever Flick starts.
+
 ## [0.1.50] - 2026-12-18
 
 ### Added
