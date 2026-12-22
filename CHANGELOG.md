@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.52] - 2026-12-22
+
+### Added
+
+- Choose **Everything visible** or **Original image only** in the Move UI toolbar.
+- Copy or cut a selected area with Ctrl+C or Ctrl+X. Ctrl+V pastes a movable copy at the pointer in the editor. Ctrl+Shift+C still copies the whole image.
+
+### Fixed
+
+- Moving or duplicating a selection now uses the visible pixels by default, including earlier edits and only the portions of annotations inside the box.
+
 ## [0.1.51] - 2026-12-18
 
 ### Fixed

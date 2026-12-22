@@ -1,5 +1,5 @@
 use super::*;
-use crate::annotation::{Rect, Repair};
+use crate::annotation::{Content, Cutout, Rect, Repair};
 
 #[derive(Clone, Copy)]
 pub(super) enum ExportFormat {
@@ -37,6 +37,9 @@ pub(super) struct ClipboardImage {
 impl ClipboardImage {
     pub fn render(image: ImageSnapshot, marks: &[Mark]) -> Result<Self, String> {
         let surface = compose(&image.into_pixbuf(), marks, false)?;
+        Self::from_surface(surface)
+    }
+    fn from_surface(surface: cairo::ImageSurface) -> Result<Self, String> {
         let (width, height, stride) =
             (surface.width(), surface.height(), surface.stride() as usize);
         let pixels = surface.take_data().map_err(|err| err.to_string())?;
@@ -47,13 +50,79 @@ impl ClipboardImage {
             bytes: glib::Bytes::from_owned(pixels),
         })
     }
-    pub fn texture(&self) -> gdk::MemoryTexture {
-        let format = if cfg!(target_endian = "little") {
+    /// Capture in image coordinates, before drawing selection handles or guides.
+    pub fn region(source: &cairo::Surface, marks: &[Mark], r: Rect) -> Result<Self, String> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, r.w, r.h)
+            .map_err(|e| e.to_string())?;
+        {
+            let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
+            cr.translate(-f64::from(r.x), -f64::from(r.y));
+            paint_layers(&cr, source, marks).map_err(|e| e.to_string())?;
+        }
+        Self::from_surface(surface)
+    }
+
+    pub fn piece(source: &cairo::Surface, piece: &Cutout) -> Result<Self, String> {
+        let t = piece.target;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, t.w, t.h)
+            .map_err(|e| e.to_string())?;
+        {
+            let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
+            cr.translate(-f64::from(t.x), -f64::from(t.y));
+            paint_piece(&cr, source, piece).map_err(|e| e.to_string())?;
+        }
+        Self::from_surface(surface)
+    }
+
+    pub fn into_bytes(self) -> glib::Bytes {
+        self.bytes
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    pub fn from_texture(texture: &gdk::Texture) -> Result<Self, String> {
+        let (width, height) = (texture.width(), texture.height());
+        let stride = cairo::Format::ARgb32
+            .stride_for_width(width as u32)
+            .map_err(|e| e.to_string())? as usize;
+        let mut downloader = gdk::TextureDownloader::new(texture);
+        downloader.set_format(Self::format());
+        let (bytes, pitch) = downloader.download_bytes();
+        // External clipboard providers may pad their scanlines.
+        let bytes = if pitch == stride {
+            bytes
+        } else {
+            let mut packed = Vec::with_capacity(stride * height as usize);
+            for row in bytes.chunks(pitch).take(height as usize) {
+                packed.extend_from_slice(&row[..stride]);
+            }
+            glib::Bytes::from_owned(packed)
+        };
+        Ok(Self {
+            width,
+            height,
+            stride,
+            bytes,
+        })
+    }
+
+    pub fn format() -> gdk::MemoryFormat {
+        if cfg!(target_endian = "little") {
             gdk::MemoryFormat::B8g8r8a8Premultiplied
         } else {
             gdk::MemoryFormat::A8r8g8b8Premultiplied
-        };
-        gdk::MemoryTexture::new(self.width, self.height, format, &self.bytes, self.stride)
+        }
+    }
+    pub fn texture(&self) -> gdk::MemoryTexture {
+        gdk::MemoryTexture::new(
+            self.width,
+            self.height,
+            Self::format(),
+            &self.bytes,
+            self.stride,
+        )
     }
 }
 
@@ -169,58 +238,92 @@ pub(super) fn paint_layers(
 ) -> Result<(), cairo::Error> {
     cr.set_source_surface(source, 0., 0.)?;
     cr.paint()?;
-    let pieces = marks.iter().filter_map(|m| {
-        if let Geometry::Cutout(piece) = &m.geometry {
-            Some(piece)
-        } else {
-            None
-        }
+    // Original-only repairs belong below every piece, including swapped regions.
+    let originals = marks.iter().filter_map(|m| match &m.geometry {
+        Geometry::Cutout(c) if c.original() => Some(c),
+        _ => None,
     });
-    for piece in pieces.clone() {
-        let Some(fill) = piece.repair else { continue };
-        let r = piece.source;
-        cr.save()?;
-        clip(cr, r);
-        cr.set_operator(cairo::Operator::Source);
-        match fill {
-            Repair::Solid((r, g, b, a)) => cr.set_source_rgba(r, g, b, a),
-            Repair::Gradient(a, b, vertical) => {
-                let (x, y) = (r.x as f64, r.y as f64);
-                let (u, v) = if vertical {
-                    (x, y + r.h as f64)
-                } else {
-                    (x + r.w as f64, y)
-                };
-                let gradient = cairo::LinearGradient::new(x, y, u, v);
-                gradient.add_color_stop_rgba(0., a.0, a.1, a.2, a.3);
-                gradient.add_color_stop_rgba(1., b.0, b.1, b.2, b.3);
-                cr.set_source(&gradient)?;
-            }
-        }
-        cr.paint()?;
-        cr.restore()?;
+    for piece in originals.clone() {
+        paint_repair(cr, piece)?;
     }
-    for piece in pieces {
-        let (r, t) = (piece.source, piece.target);
-        cr.save()?;
-        clip(cr, t);
-        cr.translate(t.x as f64, t.y as f64);
-        cr.scale(t.w as f64 / r.w as f64, t.h as f64 / r.h as f64);
-        cr.set_source_surface(source, -(r.x as f64), -(r.y as f64))?;
-        cr.source().set_filter(if r.w == t.w && r.h == t.h {
-            cairo::Filter::Nearest
-        } else {
-            cairo::Filter::Bilinear
-        });
-        cr.paint()?;
-        cr.restore()?;
+    for piece in originals {
+        paint_piece(cr, source, piece)?;
     }
+    // Visible cuts mask earlier annotations, but never cover later edits.
     for m in marks {
-        if !matches!(m.geometry, Geometry::Cutout(_)) {
-            m.draw(cr)?;
+        match &m.geometry {
+            Geometry::Cutout(c) if c.original() => {}
+            Geometry::Cutout(c) => {
+                paint_repair(cr, c)?;
+                paint_piece(cr, source, c)?;
+            }
+            _ => m.draw(cr)?,
         }
     }
     Ok(())
+}
+
+fn paint_repair(cr: &cairo::Context, piece: &Cutout) -> Result<(), cairo::Error> {
+    let Some(fill) = piece.repair else {
+        return Ok(());
+    };
+    let r = piece.source;
+    cr.save()?;
+    clip(cr, r);
+    cr.set_operator(cairo::Operator::Source);
+    match fill {
+        Repair::Solid((r, g, b, a)) => cr.set_source_rgba(r, g, b, a),
+        Repair::Gradient(a, b, vertical) => {
+            let (x, y) = (r.x as f64, r.y as f64);
+            let (u, v) = if vertical {
+                (x, y + r.h as f64)
+            } else {
+                (x + r.w as f64, y)
+            };
+            let gradient = cairo::LinearGradient::new(x, y, u, v);
+            gradient.add_color_stop_rgba(0., a.0, a.1, a.2, a.3);
+            gradient.add_color_stop_rgba(1., b.0, b.1, b.2, b.3);
+            cr.set_source(&gradient)?;
+        }
+    }
+    cr.paint()?;
+    cr.restore()?;
+    Ok(())
+}
+
+fn paint_piece(
+    cr: &cairo::Context,
+    source: &cairo::Surface,
+    piece: &Cutout,
+) -> Result<(), cairo::Error> {
+    if piece.hole() {
+        return Ok(());
+    }
+    let (r, t) = (piece.source, piece.target);
+    cr.save()?;
+    clip(cr, t);
+    cr.translate(t.x as f64, t.y as f64);
+    cr.scale(t.w as f64 / r.w as f64, t.h as f64 / r.h as f64);
+    if let Content::Frozen(bytes) = &piece.content {
+        let pixels = cairo::ImageSurface::create_for_data(
+            bytes.to_vec(),
+            cairo::Format::ARgb32,
+            r.w,
+            r.h,
+            r.w * 4,
+        )?;
+        cr.set_source_surface(&pixels, 0., 0.)?;
+        cr.source().set_extend(cairo::Extend::Pad);
+    } else {
+        cr.set_source_surface(source, -(r.x as f64), -(r.y as f64))?;
+    }
+    cr.source().set_filter(if r.w == t.w && r.h == t.h {
+        cairo::Filter::Nearest
+    } else {
+        cairo::Filter::Bilinear
+    });
+    cr.paint()?;
+    cr.restore()
 }
 
 pub(super) fn new_copy(file: &gio::File, bytes: &[u8]) -> Result<gio::File, String> {
@@ -392,6 +495,7 @@ mod tests {
         let piece = |source, target, repair| Mark {
             style: style.clone(),
             geometry: Geometry::Cutout(Cutout {
+                content: Content::Original,
                 source,
                 target,
                 repair,

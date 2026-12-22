@@ -1,7 +1,8 @@
 use super::*;
-use crate::annotation::{midpoints, nearest_span, Cutout, Rect, Repair};
+use crate::annotation::{midpoints, nearest_span, Content, Cutout, Rect, Repair};
 use crate::viewport::{pan_for_zoom, Transform};
 use document::Document;
+use export::ClipboardImage;
 use std::sync::Arc;
 
 enum Action {
@@ -33,6 +34,8 @@ pub(super) struct Draft {
     pub candidates: Vec<Rect>,
     pub space: bool,
     pub snap: bool,
+    pub original_only: bool,
+    pub capture_error: Option<String>,
     pub picker: Option<Picker>,
     drag: Option<Gesture>,
     guides: [Option<f64>; 2],
@@ -54,6 +57,8 @@ impl Draft {
             candidates: Vec::new(),
             space: false,
             snap: true,
+            original_only: false,
+            capture_error: None,
             picker: None,
             drag: None,
             guides: [None; 2],
@@ -161,9 +166,10 @@ impl Draft {
             self.crop = self.candidates.first().copied();
         }
     }
-    fn piece(&self, r: Rect) -> Mark {
+    fn cutout(&self, r: Rect, content: Content) -> Mark {
         Mark {
             geometry: Geometry::Cutout(Cutout {
+                content,
                 source: r,
                 target: r,
                 repair: Some(self.image.repair(r)),
@@ -171,6 +177,123 @@ impl Draft {
             style: self.style.clone(),
         }
     }
+
+    fn capture(&self, r: Rect) -> Result<ClipboardImage, String> {
+        let marks = if self.original_only {
+            &[][..]
+        } else {
+            &self.doc.marks
+        };
+        ClipboardImage::region(&self.source, marks, r)
+    }
+
+    fn piece(&mut self, r: Rect) -> Option<Mark> {
+        let content = if self.original_only {
+            Content::Original
+        } else {
+            match self.capture(r) {
+                Ok(pixels) => Content::Frozen(pixels.into_bytes()),
+                Err(err) => {
+                    self.capture_error = Some(format!("Could not capture selection — {err}"));
+                    return None;
+                }
+            }
+        };
+        Some(self.cutout(r, content))
+    }
+
+    // A box samples the chosen layer. An already lifted piece owns its pixels.
+    pub fn copy_selection(&self) -> Result<ClipboardImage, String> {
+        if let Some(r) = self.crop {
+            return self.capture(r);
+        }
+        if let Some(Mark {
+            geometry: Geometry::Cutout(c),
+            ..
+        }) = self.doc.current()
+        {
+            return ClipboardImage::piece(&self.source, c);
+        }
+        Err("Select an area with Move UI first.".into())
+    }
+
+    pub fn cut_selection(&mut self) {
+        if let Some(r) = self.crop {
+            self.doc.add(self.cutout(
+                r,
+                Content::Hole {
+                    original: self.original_only,
+                },
+            ));
+            self.clear_crop();
+            self.doc.select(None);
+        } else if let Some(Mark {
+            geometry: Geometry::Cutout(c),
+            ..
+        }) = self.doc.current()
+        {
+            if c.repair.is_some() {
+                // Removing the destination must not bring back its original source.
+                self.doc.edit(|m| {
+                    if let Geometry::Cutout(c) = &mut m.geometry {
+                        c.content = Content::Hole {
+                            original: c.original(),
+                        };
+                    }
+                });
+                self.doc.select(None);
+            } else {
+                self.doc.delete();
+            }
+        }
+    }
+
+    pub fn paste_center(&self, view: (f64, f64), pointer: Option<(f64, f64)>) -> (f64, f64) {
+        let t = self.transform(view);
+        let (w, h) = self.size();
+        if let Some((x, y)) = pointer.map(|p| t.image_point(p)) {
+            if (0. ..w).contains(&x) && (0. ..h).contains(&y) {
+                return (x, y);
+            }
+        }
+        let (l, top) = t.image_point((0., 0.));
+        let (r, b) = t.image_point(view);
+        (
+            (l.clamp(0., w) + r.clamp(0., w)) / 2.,
+            (top.clamp(0., h) + b.clamp(0., h)) / 2.,
+        )
+    }
+
+    pub fn paste(&mut self, pixels: ClipboardImage, center: (f64, f64)) {
+        let (w, h) = pixels.size();
+        let source = Rect { x: 0, y: 0, w, h };
+        let scale = (self.image.width as f64 / w as f64)
+            .min(self.image.height as f64 / h as f64)
+            .min(1.);
+        let w = (w as f64 * scale).round().max(1.) as i32;
+        let h = (h as f64 * scale).round().max(1.) as i32;
+        let target = Rect {
+            x: ((center.0 - w as f64 / 2.).round() as i32).clamp(0, self.image.width - w),
+            y: ((center.1 - h as f64 / 2.).round() as i32).clamp(0, self.image.height - h),
+            w,
+            h,
+        };
+        if self.tool != Tool::Move {
+            self.change_tool(Tool::Select);
+        }
+        self.picker = None;
+        self.clear_crop();
+        self.doc.add(Mark {
+            geometry: Geometry::Cutout(Cutout {
+                source,
+                target,
+                content: Content::Frozen(pixels.into_bytes()),
+                repair: None,
+            }),
+            style: self.style.clone(),
+        });
+    }
+
     pub fn place_text(&mut self, origin: Point, value: String, existing: bool) {
         let geometry = Geometry::Text(origin, value);
         let size = self.size();
@@ -189,11 +312,10 @@ impl Draft {
         }
     }
     pub fn duplicate(&mut self) {
-        let Some(mut m) = self
-            .crop
-            .map(|r| self.piece(r))
-            .or_else(|| self.doc.current().cloned())
-        else {
+        let Some(mut m) = (match self.crop {
+            Some(r) => self.piece(r),
+            None => self.doc.current().cloned(),
+        }) else {
             return;
         };
         if let Geometry::Cutout(piece) = &mut m.geometry {
@@ -207,7 +329,7 @@ impl Draft {
     pub fn nudge(&mut self, dx: f64, dy: f64) {
         let size = self.size();
         if let Some(r) = self.crop {
-            let mut m = self.piece(r);
+            let Some(mut m) = self.piece(r) else { return };
             m.translate(dx, dy);
             keep_inside(&mut m, size);
             if matches!(&m.geometry,Geometry::Cutout(c) if c.target!=r) {
@@ -233,15 +355,25 @@ impl Draft {
         }
     }
     fn hit(&self, p: Point, tol: f64) -> Option<usize> {
-        // Annotations are displayed above all moved image fragments.
-        for cutouts in [false, true] {
-            if let Some(i) = self.doc.marks.iter().rposition(|m| {
-                matches!(m.geometry, Geometry::Cutout(_)) == cutouts && m.hit_test(p, tol)
-            }) {
+        // Match paint order. A visible repair hides earlier objects at this point.
+        for (i, m) in self.doc.marks.iter().enumerate().rev() {
+            if let Geometry::Cutout(c) = &m.geometry {
+                if c.original() {
+                    continue;
+                }
+                if !c.hole() && c.target.contains(p) {
+                    return Some(i);
+                }
+                if c.repair.is_some() && c.source.contains(p) {
+                    return None;
+                }
+            } else if m.hit_test(p, tol) {
                 return Some(i);
             }
         }
-        None
+        self.doc.marks.iter().rposition(|m| {
+            matches!(&m.geometry, Geometry::Cutout(c) if c.original() && !c.hole() && c.target.contains(p))
+        })
     }
     fn clamp(&self, p: Point) -> Point {
         Point {
@@ -382,8 +514,9 @@ impl Draft {
             }
             return None;
         } else if let Some(r) = self.crop.filter(|r| r.contains(p)) {
+            let piece = self.piece(r)?;
             self.clear_crop();
-            self.doc.marks.push(self.piece(r));
+            self.doc.marks.push(piece);
             self.doc.select(Some(self.doc.marks.len() - 1));
         } else {
             match self.tool {
@@ -726,7 +859,7 @@ fn snap(
         .iter()
         .enumerate()
         .filter_map(|(i, m)| match &m.geometry {
-            Geometry::Cutout(p) if i != index => Some(p.target),
+            Geometry::Cutout(p) if i != index && !p.hole() => Some(p.target),
             _ => None,
         });
     for rect in others.chain(regions.iter().copied().filter(|r| *r != c.source)) {
@@ -756,6 +889,155 @@ mod tests {
         let im = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 300, 200).unwrap();
         im.fill(0x303030ff);
         Draft::new(im).unwrap()
+    }
+
+    fn pixel(d: &Draft, x: i32, y: i32) -> u32 {
+        let bytes = ClipboardImage::region(&d.source, &d.doc.marks, Rect { x, y, w: 1, h: 1 })
+            .unwrap()
+            .into_bytes();
+        u32::from_ne_bytes(bytes[..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn reselecting_an_earlier_move_uses_the_chosen_source() {
+        let image =
+            gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 300, 200).unwrap();
+        image.fill(0x303030ff);
+        image.new_subpixbuf(30, 30, 20, 20).fill(0xff0000ff);
+        image.new_subpixbuf(30, 100, 20, 20).fill(0x0000ffff);
+        let mut d = Draft::new(image).unwrap();
+        let view = (300., 200.);
+        d.change_tool(Tool::Move);
+        d.snap = false;
+        // Move a blue panel over the original red one. Draw a fresh box over it.
+        d.crop = Some(Rect {
+            x: 20,
+            y: 90,
+            w: 40,
+            h: 40,
+        });
+        d.nudge(0., -70.);
+        d.doc.select(None);
+        d.begin(view, 20., 20.);
+        d.update(view, 40., 40.);
+        d.end();
+        let selected_color = |d: &Draft| {
+            let im = d.copy_selection().unwrap();
+            assert_eq!(im.size(), (40, 40));
+            let offset = 4 * (20 * 40 + 20);
+            u32::from_ne_bytes(im.into_bytes()[offset..offset + 4].try_into().unwrap())
+        };
+        assert_eq!(selected_color(&d), 0xff0000ff);
+        d.original_only = true;
+        assert_eq!(selected_color(&d), 0xffff0000);
+        d.duplicate();
+        assert_eq!(selected_color(&d), 0xffff0000);
+        d.history(false);
+        d.original_only = false;
+        d.crop = Some(Rect {
+            x: 20,
+            y: 20,
+            w: 40,
+            h: 40,
+        });
+        d.begin(view, 40., 40.);
+        d.update(view, 100., 0.);
+        assert_eq!(pixel(&d, 140, 40), 0xff0000ff);
+        d.end();
+        assert_eq!(pixel(&d, 40, 40), 0xff303030);
+        d.original_only = true;
+        d.begin(view, 140., 40.);
+        d.update(view, 50., 60.);
+        d.end();
+        assert_eq!(pixel(&d, 190, 100), 0xff0000ff);
+        assert_eq!(pixel(&d, 140, 40), 0xff303030);
+        let png = d
+            .image
+            .clone()
+            .render(&d.doc.marks, ExportFormat::Png)
+            .unwrap();
+        let mut saved = cairo::ImageSurface::create_from_png(&mut png.as_slice()).unwrap();
+        let preview = ClipboardImage::render(d.image.clone(), &d.doc.marks).unwrap();
+        assert_eq!(&*saved.data().unwrap(), preview.into_bytes().as_ref());
+        d.cut_selection();
+        assert_eq!(pixel(&d, 190, 100), 0xff303030);
+        assert_eq!(pixel(&d, 40, 40), 0xff303030);
+        d.history(false);
+        assert_eq!(pixel(&d, 190, 100), 0xff0000ff);
+    }
+
+    #[test]
+    fn cut_masks_only_the_selected_part_of_an_arrow_and_is_reversible() {
+        let mut d = blank();
+        d.doc.add(Mark {
+            geometry: Geometry::Arrow(vec![Point { x: 5., y: 30. }, Point { x: 155., y: 30. }]),
+            style: Style {
+                color: (1., 0., 0., 1.),
+                width: 4.,
+                ..Style::default()
+            },
+        });
+        d.change_tool(Tool::Move);
+        let area = Rect {
+            x: 30,
+            y: 10,
+            w: 40,
+            h: 40,
+        };
+        d.crop = Some(area);
+        let copy = d.copy_selection().unwrap();
+        assert_eq!(pixel(&d, 30, 30), 0xffff0000);
+        d.cut_selection();
+        for x in [29, 70] {
+            assert_eq!(pixel(&d, x, 30), 0xffff0000);
+        }
+        for x in [30, 69] {
+            assert_eq!(pixel(&d, x, 30), 0xff303030);
+        }
+        assert!(d.hit(Point { x: 50., y: 30. }, 1.).is_none());
+        d.history(false);
+        assert_eq!(pixel(&d, 30, 30), 0xffff0000);
+        d.history(true);
+        assert!(d.doc.current().is_none());
+        d.paste(copy, (180., 120.));
+        assert_eq!(pixel(&d, 180, 120), 0xffff0000);
+        d.duplicate();
+        assert_eq!(pixel(&d, 192, 132), 0xffff0000);
+        d.history(false);
+        assert_eq!(pixel(&d, 192, 132), 0xff303030);
+    }
+
+    #[test]
+    fn paste_tracks_the_pointer_under_zoom_and_pan_and_keeps_edges_inside() {
+        let mut d = blank();
+        let view = (300., 200.);
+        d.zoom = 2.;
+        d.pan = (-30., 20.);
+        let center = d.paste_center(view, Some((40., 80.)));
+        assert_eq!(center, (110., 80.));
+        assert_eq!(d.paste_center(view, None), (165., 90.));
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 40,
+            h: 30,
+        };
+        d.crop = Some(r);
+        let copy = d.copy_selection().unwrap();
+        d.paste(copy, center);
+        assert!(d.crop.is_none());
+        assert_eq!(
+            d.doc.current().unwrap().bounds(),
+            Some((90., 65., 130., 95.))
+        );
+        let copy = d.copy_selection().unwrap();
+        d.paste(copy, (299., 1.));
+        assert_eq!(
+            d.doc.current().unwrap().bounds(),
+            Some((260., 0., 300., 30.))
+        );
+        d.fit();
+        assert_eq!(d.paste_center((400., 200.), Some((20., 90.))), (150., 100.));
     }
     #[test]
     fn repeated_drawing_sampling_and_history_preserve_the_active_tool() {
@@ -878,7 +1160,7 @@ mod tests {
         d.begin(view, right.x * 2., right.y * 2.);
         d.update(view, 40., 30.);
         d.end();
-        let Geometry::Cutout(c) = d.doc.current().unwrap().geometry else {
+        let Geometry::Cutout(c) = &d.doc.current().unwrap().geometry else {
             panic!()
         };
         assert_eq!(c.source, source);
@@ -925,7 +1207,7 @@ mod tests {
         d.begin(view, 40., 40.);
         d.update(view, 80., 50.);
         d.end();
-        let Geometry::Cutout(c) = d.doc.marks[0].geometry else {
+        let Geometry::Cutout(c) = &d.doc.marks[0].geometry else {
             panic!()
         };
         assert_eq!(c.source, r);
@@ -965,7 +1247,7 @@ mod tests {
         assert_eq!(d.guides[0], Some(110.));
         d.end();
         let rect = |d: &Draft| {
-            let Geometry::Cutout(c) = d.doc.current().unwrap().geometry else {
+            let Geometry::Cutout(c) = &d.doc.current().unwrap().geometry else {
                 panic!()
             };
             assert_eq!(c.source, source);

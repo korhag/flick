@@ -29,7 +29,8 @@ impl Document {
         !self.redo.is_empty()
     }
     pub fn select(&mut self, i: Option<usize>) {
-        self.selected = i;
+        self.selected =
+            i.filter(|&i| !matches!(&self.marks[i].geometry, Geometry::Cutout(c) if c.hole()));
         self.node = None;
     }
     pub fn current(&self) -> Option<&Mark> {

@@ -82,6 +82,8 @@ impl Editor {
                 Some('s') if shift => self.save_as(),
                 Some('s') => self.export(Job::Quick),
                 Some('c') if shift => self.export(Job::Clipboard),
+                Some('c' | 'x') if !shift => self.copy_area(ch == Some('x')),
+                Some('v') if !shift => self.paste_area(),
                 Some('d') => self.modify(Draft::duplicate),
                 Some('0') => self.modify(Draft::fit),
                 _ => return Proceed,
@@ -109,6 +111,52 @@ impl Editor {
         }
         Stop
     }
+    fn copy_area(&self, cut: bool) {
+        let pixels = self.draft.borrow().copy_selection();
+        let result = pixels.and_then(|image| {
+            let texture: gdk::Texture = image.texture().upcast();
+            self.clipboard
+                .set_content(Some(&gdk::ContentProvider::for_value(&texture.to_value())))
+                .map_err(|e| e.to_string())
+        });
+        match result {
+            Err(message) => self.hint(&message),
+            Ok(()) if cut => {
+                self.modify(Draft::cut_selection);
+                self.hint("Selection cut. Point to a destination and press Ctrl+V.");
+            }
+            Ok(()) => self.hint("Selection copied. Point to a destination and press Ctrl+V."),
+        }
+    }
+
+    fn paste_area(self: &Rc<Self>) {
+        // Resolve the destination at keypress, before the asynchronous clipboard read.
+        let center = self
+            .draft
+            .borrow()
+            .paste_center(self.view(), self.pointer.get());
+        let clipboard = self.clipboard.clone();
+        let weak = Rc::downgrade(self);
+        self.waiting.set(None);
+        self.busy.set(true);
+        self.ui.work.set_sensitive(false);
+        self.hint("Pasting image…");
+        glib::MainContext::default().spawn_local(async move {
+            let result = clipboard.read_texture_future().await;
+            let Some(editor) = weak.upgrade() else { return };
+            editor.busy.set(false);
+            editor.ui.work.set_sensitive(true);
+            editor.ui.area.grab_focus();
+            match result.ok().flatten() {
+                Some(texture) => match export::ClipboardImage::from_texture(&texture) {
+                    Ok(image) => editor.modify(|d| d.paste(image, center)),
+                    Err(message) => editor.hint(&message),
+                },
+                None => editor.hint("Copy an image or a selection before pasting."),
+            }
+        });
+    }
+
     pub(super) fn view(&self) -> (f64, f64) {
         (self.ui.area.width() as f64, self.ui.area.height() as f64)
     }

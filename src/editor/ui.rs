@@ -30,6 +30,7 @@ pub(super) struct Controls {
     line: gtk::Box,
     font: gtk::Box,
     snap: gtk::CheckButton,
+    source: gtk::DropDown,
     duplicate: gtk::Button,
     delete: gtk::Button,
     cycle: gtk::Button,
@@ -151,6 +152,10 @@ impl Controls {
         font.append(&gtk::Label::new(Some("Size")));
         font.append(&text_size);
         let snap = gtk::CheckButton::with_label("Snap");
+        let source = gtk::DropDown::from_strings(&["Everything visible", "Original image only"]);
+        source.set_tooltip_text(Some(
+            "Source for new selections. Original image only leaves earlier edits in place.",
+        ));
         snap.set_active(true);
         let cycle = button("Next boundary", "Cycle through nested panels and buttons");
         let duplicate = button("Duplicate", "Duplicate selection (Ctrl+D)");
@@ -219,6 +224,7 @@ impl Controls {
         controls.append(&fill_button);
         controls.append(&pick_fill);
         controls.append(&font);
+        controls.append(&source);
         controls.append(&snap);
         for b in [
             &cycle,
@@ -315,6 +321,7 @@ impl Controls {
             line,
             font,
             snap,
+            source,
             duplicate,
             delete,
             cycle,
@@ -425,6 +432,9 @@ impl Editor {
         ui.text_size.set_value(style.text_size);
         ui.cycle
             .set_visible(d.crop.is_some() && d.candidates.len() > 1);
+        ui.source
+            .set_visible(d.tool == Tool::Move || d.crop.is_some());
+        ui.source.set_selected(u32::from(d.original_only));
         ui.snap
             .set_visible(cut || d.crop.is_some() || d.tool == Tool::Move);
         ui.duplicate
@@ -456,10 +466,10 @@ impl Editor {
             })
         } else if d.crop.is_some() {
             Some(
-                "Drag to move   ·   Drag a corner or edge handle to resize   ·   Ctrl+D to duplicate",
+                "Drag to move   ·   Ctrl+C copy   ·   Ctrl+X cut   ·   Ctrl+V paste at pointer   ·   Ctrl+D duplicate",
             )
         } else if cut {
-            Some("Drag to move or resize   ·   Arrow keys to nudge   ·   Shift for 10 pixels")
+            Some("Drag to move or resize   ·   Arrow keys to nudge   ·   Ctrl+C copy   ·   Ctrl+X cut   ·   Ctrl+V paste")
         } else if d.tool == Tool::Move {
             Some(if self.detecting.get() {
                 "Finding interface boundaries…   Click a control or drag to select manually."
@@ -483,6 +493,10 @@ impl Editor {
         };
         if let Some(text) = tip {
             self.hint(text);
+        }
+        drop(d);
+        if let Some(error) = self.draft.borrow_mut().capture_error.take() {
+            self.hint(&error);
         }
         self.syncing.set(false);
         ui.area.queue_draw();
@@ -638,6 +652,15 @@ impl Editor {
             self,
             move |b| e.style(|s| s.text_size = b.value())
         ));
+        ui.source.connect_selected_notify(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| {
+                if !e.syncing.get() {
+                    e.modify(|d| d.original_only = b.selected() == 1);
+                }
+            }
+        ));
         ui.snap.connect_toggled(glib::clone!(
             #[weak(rename_to=e)]
             self,
@@ -711,5 +734,102 @@ impl Editor {
             e.ui.menu.popdown();
             e.save_as();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::Rect;
+
+    #[test]
+    #[ignore = "requires a GTK display and exclusive use of the main context"]
+    fn selection_shortcuts_and_source_selector() {
+        gtk::init().unwrap();
+        let session = Rc::new(Session {
+            root: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            window: glib::WeakRef::new(),
+            file: None,
+            editor: RefCell::new(None),
+            cancel: gio::Cancellable::new(),
+            done: Box::new(|_, _| {}),
+        });
+        let image =
+            gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 300, 200).unwrap();
+        image.fill(0x303030ff);
+        image.new_subpixbuf(30, 20, 40, 30).fill(0xff0000ff);
+        let clipboard = glib::Object::new::<gdk::Clipboard>();
+        clipboard.set_texture(&gdk::Texture::for_pixbuf(&image));
+        let editor = Editor::new(
+            &session,
+            Draft::new(image).unwrap(),
+            None,
+            clipboard.clone(),
+        );
+        assert!(!editor.ui.source.get_visible());
+        editor.modify(|d| d.change_tool(Tool::Move));
+        assert!(editor.ui.source.get_visible());
+        assert_eq!(editor.ui.source.selected(), 0);
+        editor.ui.source.set_selected(1);
+        assert!(editor.draft.borrow().original_only);
+        editor.ui.source.set_selected(0);
+        assert!(!editor.draft.borrow().original_only);
+        let area = Rect {
+            x: 30,
+            y: 20,
+            w: 40,
+            h: 30,
+        };
+        editor.modify(|d| d.crop = Some(area));
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let context = glib::MainContext::default();
+        let key = |k| {
+            assert_eq!(editor.key(k, ctrl), glib::Propagation::Stop);
+            while editor.busy.get() {
+                context.iteration(true);
+            }
+        };
+        key(gdk::Key::c);
+        assert!(!editor.draft.borrow().doc.dirty());
+        let texture = context
+            .block_on(clipboard.read_texture_future())
+            .unwrap()
+            .unwrap();
+        assert_eq!((texture.width(), texture.height()), (40, 30));
+        // Read the PNG as a separate consumer would.
+        let png = texture.save_to_png_bytes();
+        let mut decode = cairo::ImageSurface::create_from_png(&mut png.as_ref()).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(decode.data().unwrap()[..4].try_into().unwrap()),
+            0xffff0000
+        );
+        editor.ui.area.allocate(600, 400, -1, None);
+        editor.pointer.set(Some((400., 200.)));
+        key(gdk::Key::v);
+        assert_eq!(
+            editor.draft.borrow().doc.current().unwrap().bounds(),
+            Some((180., 85., 220., 115.))
+        );
+        key(gdk::Key::x);
+        assert!(!editor.draft.borrow().doc.dirty());
+        key(gdk::Key::z);
+        assert!(editor.draft.borrow().doc.dirty());
+        editor.edit_text(Point { x: 10., y: 10. }, None);
+        for k in [gdk::Key::c, gdk::Key::x, gdk::Key::v] {
+            assert_eq!(editor.key(k, ctrl), glib::Propagation::Proceed);
+        }
+        editor.finish_text(false);
+        assert_eq!(
+            editor.key(gdk::Key::c, ctrl | gdk::ModifierType::SHIFT_MASK),
+            glib::Propagation::Stop
+        );
+        while editor.busy.get() {
+            context.iteration(true);
+        }
+        let texture = context
+            .block_on(clipboard.read_texture_future())
+            .unwrap()
+            .unwrap();
+        assert_eq!((texture.width(), texture.height()), (300, 200));
     }
 }

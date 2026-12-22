@@ -224,13 +224,37 @@ pub enum Repair {
     Gradient(Rgba, Rgba, bool),
 }
 
-/// Source rectangles always refer to the immutable full-resolution image.
+/// Frozen pixels are native, premultiplied Cairo ARGB32 at source size.
+/// Bytes are shared across duplicates, undo history and the export worker.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    Original,
+    Frozen(gtk::glib::Bytes),
+    // A cut leaves only the repair, in the same layer as the removed piece.
+    Hole { original: bool },
+}
+
+/// Source rectangles stay fixed even when the target is moved or resized.
 /// Copies have no repair. Moving a piece never moves its repair.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cutout {
+    pub content: Content,
     pub source: Rect,
     pub target: Rect,
     pub repair: Option<Repair>,
+}
+
+impl Cutout {
+    pub fn original(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Original | Content::Hole { original: true }
+        )
+    }
+
+    pub fn hole(&self) -> bool {
+        matches!(self.content, Content::Hole { .. })
+    }
 }
 
 impl Point {
@@ -596,6 +620,7 @@ mod tests {
             Geometry::Rectangle(a, b),
             Geometry::Ellipse(b, a),
             Geometry::Cutout(Cutout {
+                content: Content::Original,
                 source: rect,
                 target: rect,
                 repair: None,

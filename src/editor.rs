@@ -165,7 +165,7 @@ impl Session {
             match result.and_then(|(image, overwrite)| Draft::new(image).map(|d| (d, overwrite))) {
                 Ok((draft, overwrite)) => {
                     session.root.remove(&placeholder);
-                    let editor = Editor::new(&session, draft, overwrite);
+                    let editor = Editor::new(&session, draft, overwrite, session.root.clipboard());
                     session.editor.replace(Some(editor));
                 }
                 Err(e) => {
@@ -224,6 +224,7 @@ enum Prompt {
 
 struct Editor {
     session: Weak<Session>,
+    clipboard: gdk::Clipboard,
     draft: RefCell<Draft>,
     overwrite: Option<(FormatKind, String)>,
     ui: Controls,
@@ -251,10 +252,12 @@ impl Editor {
         session: &Rc<Session>,
         draft: Draft,
         overwrite: Option<(FormatKind, String)>,
+        clipboard: gdk::Clipboard,
     ) -> Rc<Self> {
         let ui = Controls::new(&session.root, session.file.is_some(), overwrite.is_some());
         let editor = Rc::new(Self {
             session: Rc::downgrade(session),
+            clipboard,
             draft: RefCell::new(draft),
             overwrite,
             ui,
@@ -402,7 +405,7 @@ impl Editor {
             match result {
                 Ok(Output::Saved(saved)) => session.finish(Some(saved), false),
                 Ok(Output::Copied(pixels)) => {
-                    editor.ui.area.clipboard().set_texture(&pixels.texture());
+                    editor.clipboard.set_texture(&pixels.texture());
                     editor.hint("Image copied to clipboard");
                 }
                 Err(e) => editor.hint(&format!(
