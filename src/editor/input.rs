@@ -166,7 +166,11 @@ impl Editor {
             #[weak(rename_to=e)]
             self,
             move |_, cr, w, h| {
-                if let Err(err) = e.draft.borrow().draw(cr, w, h) {
+                let text = e
+                    .text
+                    .get()
+                    .map(|(origin, existing)| (origin, e.ui.entry.text().to_string(), existing));
+                if let Err(err) = e.draft.borrow().draw(cr, w, h, text) {
                     e.hint(&format!("Preview failed — {err}"));
                 };
             }

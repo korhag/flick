@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.53] - 2026-12-22
+
+### Added
+
+- Preview text directly on the image as you type or edit a label. Press Enter to apply it or Esc to discard the changes.
+
 ## [0.1.52] - 2026-12-22
 
 ### Added

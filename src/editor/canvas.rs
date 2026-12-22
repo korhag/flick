@@ -294,21 +294,25 @@ impl Draft {
         });
     }
 
+    fn text_mark(&self, origin: Point, value: String, existing: bool) -> Mark {
+        let mut mark = Mark {
+            geometry: Geometry::Text(origin, value),
+            style: if existing {
+                self.doc.current().map_or(&self.style, |m| &m.style).clone()
+            } else {
+                self.style.clone()
+            },
+        };
+        keep_inside(&mut mark, self.size());
+        mark
+    }
+
     pub fn place_text(&mut self, origin: Point, value: String, existing: bool) {
-        let geometry = Geometry::Text(origin, value);
-        let size = self.size();
+        let mark = self.text_mark(origin, value, existing);
         if existing {
-            self.doc.edit(|m| {
-                m.geometry = geometry;
-                keep_inside(m, size);
-            });
+            self.doc.edit(|m| *m = mark);
         } else {
-            let mut m = Mark {
-                style: self.style.clone(),
-                geometry,
-            };
-            keep_inside(&mut m, size);
-            self.doc.add(m);
+            self.doc.add(mark);
         }
     }
     pub fn duplicate(&mut self) {
@@ -731,7 +735,13 @@ impl Draft {
         None
     }
 
-    pub fn draw(&self, cr: &cairo::Context, w: i32, h: i32) -> Result<(), cairo::Error> {
+    pub fn draw(
+        &self,
+        cr: &cairo::Context,
+        w: i32,
+        h: i32,
+        text: Option<(Point, String, bool)>,
+    ) -> Result<(), cairo::Error> {
         let t = self.transform((w as f64, h as f64));
         let unit = 1. / t.scale;
         cr.save()?;
@@ -742,9 +752,26 @@ impl Draft {
         cr.clip();
         // Keep transparent repairs inside the image compositing group.
         cr.push_group();
-        export::paint_layers(cr, &self.source, &self.doc.marks)?;
+        // Replace edited text in its original layer, leaving the document untouched.
+        let marks = &self.doc.marks;
+        let editing_text = text.is_some();
+        if let Some((origin, value, existing)) = text {
+            let preview = self.text_mark(origin, value, existing);
+            let (before, after) = match self.doc.selected {
+                Some(i) if existing => (&marks[..i], &marks[i + 1..]),
+                _ => (&marks[..], &[][..]),
+            };
+            let layers = before.iter().chain([&preview]).chain(after);
+            export::paint_layers(cr, &self.source, layers)?;
+        } else {
+            export::paint_layers(cr, &self.source, marks.iter())?;
+        }
         cr.pop_group_to_source()?;
         cr.paint()?;
+        if editing_text {
+            cr.restore()?;
+            return cr.restore();
+        }
         cr.set_line_width(unit);
         cr.set_source_rgba(1., 0.25, 0.65, 0.95);
         if let Some(x) = self.guides[0] {
@@ -1286,6 +1313,45 @@ mod tests {
         d.doc.history(false);
         assert!(!d.doc.dirty());
     }
+    #[test]
+    fn text_preview_matches_apply_without_changing_history() {
+        fn pixels(d: &Draft, text: Option<(Point, String, bool)>) -> Vec<u8> {
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 200).unwrap();
+            let cr = cairo::Context::new(&surface).unwrap();
+            d.draw(&cr, 300, 200, text).unwrap();
+            drop(cr);
+            surface.take_data().unwrap().to_vec()
+        }
+
+        let mut d = blank();
+        let blank_pixels = pixels(&d, None);
+        let p = Point { x: 295., y: 2. };
+        let first = pixels(&d, Some((p, "Test".into(), false)));
+        assert!(first != blank_pixels);
+        assert!(!d.doc.dirty() && !d.doc.can_undo());
+        d.place_text(p, "Test".into(), false);
+        d.doc.select(None);
+        assert!(pixels(&d, None) == first);
+
+        d.doc.select(Some(0));
+        let Geometry::Text(origin, _) = d.doc.current().unwrap().geometry else {
+            unreachable!()
+        };
+        d.style.text_size = 60.;
+        assert!(pixels(&d, Some((origin, String::new(), true))) == blank_pixels);
+        let edited = pixels(&d, Some((origin, "New label".into(), true)));
+        assert!(edited != first);
+        d.doc.select(None);
+        assert!(pixels(&d, None) == first);
+        d.doc.select(Some(0));
+        d.place_text(origin, "New label".into(), true);
+        d.doc.select(None);
+        assert!(pixels(&d, None) == edited);
+        d.doc.history(false);
+        d.doc.select(None);
+        assert!(pixels(&d, None) == first);
+    }
+
     #[test]
     fn text_near_the_upper_right_corner_stays_visible_after_editing() {
         let mut d = blank();

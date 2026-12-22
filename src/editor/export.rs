@@ -16,7 +16,7 @@ fn compose(
         .map_err(|e| e.to_string())?;
     let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
     let source = surface_for(image)?;
-    paint_layers(&cr, &source, marks).map_err(|e| e.to_string())?;
+    paint_layers(&cr, &source, marks.iter()).map_err(|e| e.to_string())?;
     if opaque {
         cr.set_operator(cairo::Operator::DestOver);
         cr.set_source_rgb(1.0, 1.0, 1.0);
@@ -57,7 +57,7 @@ impl ClipboardImage {
         {
             let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
             cr.translate(-f64::from(r.x), -f64::from(r.y));
-            paint_layers(&cr, source, marks).map_err(|e| e.to_string())?;
+            paint_layers(&cr, source, marks.iter()).map_err(|e| e.to_string())?;
         }
         Self::from_surface(surface)
     }
@@ -231,15 +231,15 @@ fn clip(cr: &cairo::Context, r: Rect) {
     cr.clip();
 }
 
-pub(super) fn paint_layers(
+pub(super) fn paint_layers<'a>(
     cr: &cairo::Context,
     source: &cairo::Surface,
-    marks: &[Mark],
+    marks: impl Iterator<Item = &'a Mark> + Clone,
 ) -> Result<(), cairo::Error> {
     cr.set_source_surface(source, 0., 0.)?;
     cr.paint()?;
     // Original-only repairs belong below every piece, including swapped regions.
-    let originals = marks.iter().filter_map(|m| match &m.geometry {
+    let originals = marks.clone().filter_map(|m| match &m.geometry {
         Geometry::Cutout(c) if c.original() => Some(c),
         _ => None,
     });

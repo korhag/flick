@@ -668,6 +668,11 @@ impl Editor {
                 e.draft.borrow_mut().snap = b.is_active();
             }
         ));
+        ui.entry.connect_changed(glib::clone!(
+            #[weak(rename_to=area)]
+            ui.area,
+            move |_| area.queue_draw()
+        ));
         ui.entry.connect_activate(glib::clone!(
             #[weak(rename_to=e)]
             self,
