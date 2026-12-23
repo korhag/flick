@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.55] - 2026-12-23
+
+### Added
+
+- See the text box border from the first click. Drag its edges or corners to resize it while typing or after applying the label.
+- Turn on **Word wrap** to fit text to the box width. Leave it off to keep each paragraph on one line. The box grows to fit the text.
+- Apply bold, italic and underline to a whole label. Preview formatting, size and color while typing. The editing border stays out of exported images.
+
+### Changed
+
+- Press Enter for a new line, Ctrl+Enter or **Apply text** to finish, and Esc to cancel the text, formatting and box changes together.
+
+## [0.1.54] - 2026-12-23
+
+### Fixed
+
+- The toolbar shows the selected annotation’s settings and applies edits immediately, even just after drawing. Future annotations remember only the settings you change.
+- With Text active, click a label to select it, drag it to move it or double-click to edit its wording. Click empty space to add another label, even close to existing text after using a thick pen.
+- Enlarging a label near an image edge now keeps it inside the image when it fits.
+
 ## [0.1.53] - 2026-12-22
 
 ### Added

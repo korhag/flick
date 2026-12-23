@@ -234,7 +234,6 @@ struct Editor {
     waiting: Cell<Option<Point>>,
     pointer: Cell<Option<(f64, f64)>>,
     prompt: Cell<Option<Prompt>>,
-    text: Cell<Option<(Point, bool)>>,
 }
 enum Job {
     Quick,
@@ -267,7 +266,6 @@ impl Editor {
             waiting: Cell::new(None),
             pointer: Cell::new(None),
             prompt: Cell::new(None),
-            text: Cell::new(None),
         });
         editor.wire_controls();
         editor.wire_canvas();
@@ -281,7 +279,7 @@ impl Editor {
         }
         self.draft.borrow_mut().cancel_drag();
         if self.draft.borrow().doc.dirty()
-            || self.text.get().is_some() && !self.ui.entry.text().is_empty()
+            || self.draft.borrow().editing_text() && self.ui.entry.buffer().char_count() > 0
         {
             self.show_prompt(Prompt::Discard(close));
         } else if let Some(session) = self.session.upgrade() {

@@ -1,5 +1,6 @@
 //! Image-coordinate annotation objects shared by the editor and export renderer.
 use gtk::cairo::{self, Context};
+use gtk::pango;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +21,10 @@ pub struct Style {
     pub color: Rgba,
     pub width: f64,
     pub text_size: f64,
+    pub wrap: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
     pub outline: bool,
     pub fill: Fill,
     pub fill_color: Option<(f64, f64, f64)>,
@@ -32,6 +37,10 @@ impl Default for Style {
             color: (1., 0.15, 0.12, 1.),
             width: 4.,
             text_size: 28.,
+            wrap: false,
+            bold: false,
+            italic: false,
+            underline: false,
             outline: true,
             fill: Fill::None,
             fill_color: None,
@@ -114,8 +123,68 @@ pub enum Geometry {
     Arrow(Vec<Point>),
     Rectangle(Point, Point),
     Ellipse(Point, Point),
-    Text(Point, String),
+    Text(TextBox, String),
     Cutout(Cutout),
+}
+
+/// Requested frame in image coordinates. The visible frame grows to fit overflow
+/// without losing the user's chosen wrap width when wrapping is switched off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextBox {
+    pub origin: Point,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl TextBox {
+    fn layout(
+        &self,
+        text: &str,
+        style: &Style,
+    ) -> Result<(pango::Layout, Point, Point), cairo::Error> {
+        // Lay out at image scale even when the canvas is zoomed. Export runs on
+        // a worker, so only the plain text and style travel with the annotation.
+        let cr = Context::new(cairo::RecordingSurface::create(
+            cairo::Content::ColorAlpha,
+            None,
+        )?)?;
+        let layout = pangocairo::functions::create_layout(&cr);
+        let mut font = pango::FontDescription::from_string("Sans");
+        font.set_absolute_size(style.text_size * pango::SCALE as f64);
+        if style.bold {
+            font.set_weight(pango::Weight::Bold);
+        }
+        if style.italic {
+            font.set_style(pango::Style::Italic);
+        }
+        layout.set_font_description(Some(&font));
+        if style.underline {
+            let attrs = pango::AttrList::new();
+            attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
+            layout.set_attributes(Some(&attrs));
+        }
+        const PAD: f64 = 4.;
+        if style.wrap {
+            layout.set_width(((self.width - 2. * PAD).max(1.) * pango::SCALE as f64) as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+        }
+        layout.set_text(text);
+        let (ink, logical) = layout.pixel_extents();
+        // Allow glyph overhangs to use the padding before expanding the box.
+        let offset = Point {
+            x: self.origin.x + PAD.max(-ink.x() as f64),
+            y: self.origin.y + PAD.max(-ink.y() as f64),
+        };
+        let end = Point {
+            x: (self.origin.x + self.width)
+                .max(offset.x + PAD + logical.width() as f64)
+                .max(offset.x + (ink.x() + ink.width()) as f64),
+            y: (self.origin.y + self.height)
+                .max(offset.y + PAD + logical.height() as f64)
+                .max(offset.y + (ink.y() + ink.height()) as f64),
+        };
+        Ok((layout, offset, end))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,12 +448,9 @@ impl Mark {
                 let [a, _, b, _] = piece.target.corners();
                 return Some((a.x, a.y, b.x, b.y));
             }
-            Geometry::Text(origin, text) => {
-                let cr = measure()?;
-                cr.set_font_size(self.style.text_size);
-                let ext = cr.text_extents(text).ok()?;
-                let (x, y) = (origin.x + ext.x_bearing(), origin.y + ext.y_bearing());
-                return Some((x, y, x + ext.width(), y + ext.height()));
+            Geometry::Text(frame, text) => {
+                let (_, _, end) = frame.layout(text, &self.style).ok()?;
+                return Some((frame.origin.x, frame.origin.y, end.x, end.y));
             }
         };
         let first = *points.first()?;
@@ -404,6 +470,9 @@ impl Mark {
             Geometry::Rectangle(a, b) | Geometry::Ellipse(a, b) => box_handles(*a, *b).to_vec(),
             Geometry::Arrow(nodes) => nodes.clone(),
             Geometry::Cutout(piece) => piece.target.handles().to_vec(),
+            Geometry::Text(..) => self.bounds().map_or_else(Vec::new, |(x, y, r, b)| {
+                box_handles(Point { x, y }, Point { x: r, y: b }).to_vec()
+            }),
             _ => Vec::new(),
         }
     }
@@ -424,6 +493,24 @@ impl Mark {
                 }
             }
             Geometry::Cutout(piece) => piece.target = piece.target.resize(index, point),
+            Geometry::Text(frame, text) => {
+                let Ok((_, _, end)) = frame.layout(text, &self.style) else {
+                    return;
+                };
+                let (start, end) = resize_box(frame.origin, end, index, point);
+                if matches!(index, 0..=3 | 5 | 7) {
+                    frame.width = (end.x - start.x).max(16.);
+                    if matches!(index, 0 | 3 | 7) {
+                        frame.origin.x = end.x - frame.width;
+                    }
+                }
+                if matches!(index, 0..=4 | 6) {
+                    frame.height = (end.y - start.y).max(16.);
+                    if matches!(index, 0 | 1 | 4) {
+                        frame.origin.y = end.y - frame.height;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -446,7 +533,7 @@ impl Mark {
                 move_point(a, dx, dy);
                 move_point(b, dx, dy);
             }
-            Geometry::Text(point, _) => move_point(point, dx, dy),
+            Geometry::Text(frame, _) => move_point(&mut frame.origin, dx, dy),
         }
     }
 
@@ -466,11 +553,13 @@ impl Mark {
             self.geometry,
             Geometry::Rectangle(..) | Geometry::Ellipse(..)
         );
-        let tolerance = if shape && !self.style.outline {
-            tolerance
-        } else {
-            tolerance.max(self.style.width / 2.0)
-        };
+        // Text has no stroke, even when the drawing tool last used a thick line.
+        let tolerance =
+            if matches!(self.geometry, Geometry::Text(..)) || (shape && !self.style.outline) {
+                tolerance
+            } else {
+                tolerance.max(self.style.width / 2.0)
+            };
         match &self.geometry {
             Geometry::Pen(points) => {
                 points
@@ -586,10 +675,11 @@ impl Mark {
                     self.style.paint_shape(cr)?;
                 }
             }
-            Geometry::Text(point, text) => {
-                cr.set_font_size(self.style.text_size.max(1.0));
-                cr.move_to(point.x, point.y);
-                cr.show_text(text)?;
+            Geometry::Text(frame, text) => {
+                let (layout, offset, _) = frame.layout(text, &self.style)?;
+                cr.move_to(offset.x, offset.y);
+                pangocairo::functions::show_layout(cr, &layout);
+                cr.new_path();
             }
         }
         cr.restore()
@@ -600,6 +690,32 @@ impl Mark {
 mod tests {
     use super::*;
     use gtk::cairo::{Format, ImageSurface};
+
+    #[test]
+    fn text_wrap_reflows_without_changing_explicit_line_breaks() {
+        let mut frame = TextBox {
+            origin: Point { x: 0., y: 0. },
+            width: 90.,
+            height: 0.,
+        };
+        let mut style = Style {
+            text_size: 20.,
+            ..Style::default()
+        };
+        let text = "one two three four\nİstanbul";
+        let (single, _, end) = frame.layout(text, &style).unwrap();
+        assert_eq!(single.line_count(), 2);
+        assert!(end.x > frame.width);
+        style.wrap = true;
+        let (wrapped, _, taller) = frame.layout(text, &style).unwrap();
+        assert!(wrapped.line_count() > 2 && taller.y > end.y);
+        let (unbroken, _, _) = frame.layout("verylongunbrokenword", &style).unwrap();
+        assert!(unbroken.line_count() > 1);
+        frame.width = 450.;
+        let (wide, _, _) = frame.layout(text, &style).unwrap();
+        assert_eq!(wide.line_count(), 2);
+        assert_eq!(wide.text(), text);
+    }
 
     #[test]
     fn box_handles_share_the_same_anchors_in_both_drawing_directions() {

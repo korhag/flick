@@ -8,7 +8,7 @@ impl Editor {
         self.waiting.set(None);
         action(&mut self.draft.borrow_mut());
         self.refresh();
-        self.ui.area.grab_focus();
+        self.focus_editor();
     }
     pub(super) fn tool(self: &Rc<Self>, tool: Tool) {
         if tool == Tool::Move && self.draft.borrow().regions.is_empty() {
@@ -38,9 +38,15 @@ impl Editor {
             }
             return Proceed;
         }
-        if self.text.get().is_some() {
+        if self.draft.borrow().editing_text() {
             if key == gdk::Key::Escape {
                 self.finish_text(false);
+                return Stop;
+            }
+            if mods.contains(gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+            {
+                self.finish_text(true);
                 return Stop;
             }
             return Proceed;
@@ -166,11 +172,7 @@ impl Editor {
             #[weak(rename_to=e)]
             self,
             move |_, cr, w, h| {
-                let text = e
-                    .text
-                    .get()
-                    .map(|(origin, existing)| (origin, e.ui.entry.text().to_string(), existing));
-                if let Err(err) = e.draft.borrow().draw(cr, w, h, text) {
+                if let Err(err) = e.draft.borrow().draw(cr, w, h) {
                     e.hint(&format!("Preview failed — {err}"));
                 };
             }
@@ -181,7 +183,7 @@ impl Editor {
             #[weak(rename_to=e)]
             self,
             move |_, x, y| {
-                e.ui.area.grab_focus();
+                e.focus_editor();
                 e.waiting.set(None);
                 let editing = e.draft.borrow_mut().begin(e.view(), x, y);
                 if let Some(p) = editing {

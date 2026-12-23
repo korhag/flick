@@ -1,5 +1,5 @@
 use super::*;
-use crate::annotation::{midpoints, nearest_span, Content, Cutout, Rect, Repair};
+use crate::annotation::{midpoints, nearest_span, Content, Cutout, Rect, Repair, TextBox};
 use crate::viewport::{pan_for_zoom, Transform};
 use document::Document;
 use export::ClipboardImage;
@@ -23,6 +23,13 @@ struct Gesture {
     previous_selection: Option<usize>,
 }
 
+// Keep typing, formatting and frame gestures together until Apply or Escape.
+struct TextEdit {
+    mark: Mark,
+    existing: bool,
+    defaults: Style,
+}
+
 pub(super) struct Draft {
     pub image: ImageSnapshot,
     source: cairo::Surface,
@@ -38,6 +45,7 @@ pub(super) struct Draft {
     pub capture_error: Option<String>,
     pub picker: Option<Picker>,
     drag: Option<Gesture>,
+    text: Option<TextEdit>,
     guides: [Option<f64>; 2],
     zoom: f64,
     pan: (f64, f64),
@@ -61,6 +69,7 @@ impl Draft {
             capture_error: None,
             picker: None,
             drag: None,
+            text: None,
             guides: [None; 2],
             zoom: 1.,
             pan: (0., 0.),
@@ -110,24 +119,35 @@ impl Draft {
             self.clear_crop();
         }
     }
-    pub fn active_style(&self) -> &Style {
-        if self.tool == Tool::Select {
-            if let Some(m) = self.doc.current() {
-                return &m.style;
-            }
-        }
-        &self.style
+    fn active_mark(&self) -> Option<&Mark> {
+        self.text
+            .as_ref()
+            .map(|t| &t.mark)
+            .or_else(|| self.doc.current())
     }
-    pub fn edit_style(&mut self, edit: impl FnOnce(&mut Style)) {
-        // Drawing keeps the last handles active, but its style is already committed.
-        if self.tool == Tool::Select && self.doc.current().is_some() {
-            self.doc.edit(|m| {
-                if !matches!(m.geometry, Geometry::Cutout(_)) {
-                    edit(&mut m.style);
-                }
-            });
+    pub fn active_style(&self) -> &Style {
+        self.active_mark()
+            .filter(|m| !matches!(m.geometry, Geometry::Cutout(_)))
+            .map_or(&self.style, |m| &m.style)
+    }
+    pub fn edit_style(&mut self, edit: impl Fn(&mut Style)) {
+        // Replay just the changed property so older marks don't replace unrelated defaults.
+        let size = self.size();
+        let apply = |m: &mut Mark| {
+            if matches!(m.geometry, Geometry::Cutout(_)) {
+                return;
+            }
+            edit(&mut m.style);
+            if matches!(m.geometry, Geometry::Text(..)) {
+                keep_inside(m, size);
+            }
+        };
+        if let Some(text) = &mut self.text {
+            edit(&mut text.defaults);
+            apply(&mut text.mark);
         } else {
             edit(&mut self.style);
+            self.doc.edit(apply);
         }
     }
     pub fn history(&mut self, redo: bool) {
@@ -294,26 +314,60 @@ impl Draft {
         });
     }
 
-    fn text_mark(&self, origin: Point, value: String, existing: bool) -> Mark {
-        let mut mark = Mark {
-            geometry: Geometry::Text(origin, value),
-            style: if existing {
-                self.doc.current().map_or(&self.style, |m| &m.style).clone()
-            } else {
-                self.style.clone()
-            },
+    pub fn editing_text(&self) -> bool {
+        self.text.is_some()
+    }
+    pub fn start_text(&mut self, p: Point, existing: bool) {
+        let mut mark = if existing {
+            self.doc.current().expect("selected text").clone()
+        } else {
+            let frame = TextBox {
+                origin: Point {
+                    x: p.x,
+                    y: p.y - self.style.text_size,
+                },
+                width: (self.size().0 / 3.).min(10. * self.style.text_size),
+                height: 0.,
+            };
+            Mark {
+                geometry: Geometry::Text(frame, String::new()),
+                style: self.style.clone(),
+            }
         };
         keep_inside(&mut mark, self.size());
-        mark
+        self.text = Some(TextEdit {
+            mark,
+            existing,
+            defaults: self.style.clone(),
+        });
     }
-
-    pub fn place_text(&mut self, origin: Point, value: String, existing: bool) {
-        let mark = self.text_mark(origin, value, existing);
-        if existing {
-            self.doc.edit(|m| *m = mark);
-        } else {
-            self.doc.add(mark);
+    pub fn update_text(&mut self, value: String) {
+        let size = self.size();
+        if let Some(text) = &mut self.text {
+            if let Geometry::Text(_, content) = &mut text.mark.geometry {
+                *content = value;
+            }
+            keep_inside(&mut text.mark, size);
         }
+    }
+    pub fn finish_text(&mut self, apply: bool) {
+        let Some(text) = self.text.take() else { return };
+        self.drag = None;
+        if !apply {
+            return;
+        }
+        self.style = text.defaults;
+        if text.existing {
+            self.doc.edit(|m| *m = text.mark);
+        } else {
+            self.doc.add(text.mark);
+        }
+    }
+    #[cfg(test)]
+    fn place_text(&mut self, p: Point, value: String, existing: bool) {
+        self.start_text(p, existing);
+        self.update_text(value);
+        self.finish_text(true);
     }
     pub fn duplicate(&mut self) {
         let Some(mut m) = (match self.crop {
@@ -379,6 +433,10 @@ impl Draft {
             matches!(&m.geometry, Geometry::Cutout(c) if c.original() && !c.hole() && c.target.contains(p))
         })
     }
+    fn text_at(&self, p: Point, tolerance: f64) -> Option<usize> {
+        self.hit(p, tolerance)
+            .filter(|&i| matches!(self.doc.marks[i].geometry, Geometry::Text(..)))
+    }
     fn clamp(&self, p: Point) -> Point {
         Point {
             x: p.x.clamp(0., self.size().0),
@@ -398,7 +456,7 @@ impl Draft {
         if let Some(r) = self.crop {
             return nearest(&r.handles()).map(|(i, q)| (Action::Crop(r, i), q));
         }
-        let m = self.doc.current()?;
+        let m = self.active_mark()?;
         if let Some((i, q)) = nearest(&m.handles()) {
             return Some((Action::Handle(i), q));
         }
@@ -426,10 +484,11 @@ impl Draft {
                 let i = match action {
                     Action::Crop(_, i) => i,
                     Action::Handle(i)
-                        if self.doc.current().is_some_and(|m| {
+                        if self.active_mark().is_some_and(|m| {
                             matches!(
                                 m.geometry,
                                 Geometry::Cutout(_)
+                                    | Geometry::Text(..)
                                     | Geometry::Rectangle(..)
                                     | Geometry::Ellipse(..)
                             )
@@ -446,10 +505,20 @@ impl Draft {
                     _ => "ew-resize",
                 };
             }
+            if let Some(text) = &self.text {
+                return if text.mark.hit_test(p, 0.) {
+                    "move"
+                } else {
+                    "default"
+                };
+            }
             if self.crop.is_some_and(|r| r.contains(p))
                 || self.doc.current().is_some_and(
                     |m| matches!(&m.geometry, Geometry::Cutout(c) if c.target.contains(p)),
                 )
+                || (matches!(self.tool, Tool::Text | Tool::Select)
+                    && self.clamp(p) == p
+                    && self.text_at(p, 8. / t.scale).is_some())
             {
                 return "move";
             }
@@ -502,7 +571,7 @@ impl Draft {
             // Apply the drag delta to the handle, even when grabbed a few pixels off center.
             g.start = handle;
             g.action = action;
-            g.before = self.doc.current().cloned();
+            g.before = self.active_mark().cloned();
             self.doc.node = match (&g.action, self.doc.current().map(|m| &m.geometry)) {
                 (Action::Handle(i), Some(Geometry::Arrow(nodes)))
                     if *i > 0 && *i + 1 < nodes.len() =>
@@ -511,6 +580,11 @@ impl Draft {
                 }
                 _ => None,
             };
+        } else if let Some(text) = &self.text {
+            if !text.mark.hit_test(p, 0.) {
+                return None;
+            }
+            g.before = Some(text.mark.clone());
         } else if self.clamp(p) != p {
             if self.tool == Tool::Select {
                 self.doc.select(None);
@@ -524,9 +598,17 @@ impl Draft {
             self.doc.select(Some(self.doc.marks.len() - 1));
         } else {
             match self.tool {
-                Tool::Select => {
+                Tool::Select | Tool::Text => {
+                    let selection = if self.tool == Tool::Text {
+                        let Some(i) = self.text_at(p, tolerance) else {
+                            return Some(p);
+                        };
+                        Some(i)
+                    } else {
+                        self.hit(p, tolerance)
+                    };
                     self.clear_crop();
-                    self.doc.select(self.hit(p, tolerance));
+                    self.doc.select(selection);
                     g.before = Some(self.doc.current()?.clone());
                 }
                 Tool::Move => {
@@ -540,7 +622,6 @@ impl Draft {
                         g.action = Action::Box;
                     }
                 }
-                Tool::Text => return Some(p),
                 tool => {
                     let geometry = match tool {
                         Tool::Pen => Geometry::Pen(Arc::new(vec![p])),
@@ -564,7 +645,11 @@ impl Draft {
     }
 
     pub fn double_click(&mut self, view: (f64, f64), x: f64, y: f64) -> Option<(Point, String)> {
-        if !matches!(self.tool, Tool::Select | Tool::Arrow) || self.space || self.picker.is_some() {
+        if !matches!(self.tool, Tool::Select | Tool::Text | Tool::Arrow)
+            || self.editing_text()
+            || self.space
+            || self.picker.is_some()
+        {
             return None;
         }
         if self.tool == Tool::Arrow {
@@ -573,7 +658,11 @@ impl Draft {
         let t = self.transform(view);
         let (x, y) = t.image_point((x, y));
         let p = Point { x, y };
-        let i = self.hit(p, 8. / t.scale)?;
+        let i = if self.tool == Tool::Text {
+            self.text_at(p, 8. / t.scale)?
+        } else {
+            self.hit(p, 8. / t.scale)?
+        };
         if self.tool == Tool::Arrow && self.doc.selected != Some(i) {
             return None;
         }
@@ -585,7 +674,7 @@ impl Draft {
         self.clear_crop();
         self.doc.select(Some(i));
         match m.geometry {
-            Geometry::Text(origin, value) => return Some((origin, value)),
+            Geometry::Text(frame, value) => return Some((frame.origin, value)),
             Geometry::Arrow(nodes) => {
                 if let Some((j, q, d)) = nearest_span(&nodes, p) {
                     if d <= (8. / t.scale).max(m.style.width / 2.)
@@ -627,8 +716,19 @@ impl Draft {
             }
             _ => {}
         }
-        let Some(i) = self.doc.selected else { return };
         let size = self.size();
+        if let Some(text) = &mut self.text {
+            let Some(before) = &g.before else { return };
+            text.mark = before.clone();
+            match g.action {
+                Action::Handle(j) => text.mark.move_handle(j, p),
+                Action::Move => text.mark.translate(dx / scale, dy / scale),
+                _ => return,
+            }
+            keep_inside(&mut text.mark, size);
+            return;
+        }
+        let Some(i) = self.doc.selected else { return };
         match g.action {
             Action::Draw => match &mut self.doc.marks[i].geometry {
                 Geometry::Pen(points) => {
@@ -663,6 +763,9 @@ impl Draft {
                     self.doc.marks[i] = old.clone();
                 }
                 self.doc.marks[i].move_handle(j, p);
+                if matches!(self.doc.marks[i].geometry, Geometry::Text(..)) {
+                    keep_inside(&mut self.doc.marks[i], size);
+                }
             }
             Action::Bend(j) => {
                 if let Some(old) = &g.before {
@@ -687,6 +790,12 @@ impl Draft {
                 self.doc.select(g.previous_selection);
             }
             _ => {
+                if let Some(text) = &mut self.text {
+                    if let Some(before) = g.before {
+                        text.mark = before;
+                    }
+                    return;
+                }
                 if let Some(i) = self.doc.selected {
                     if let Some(old) = g.before {
                         self.doc.marks[i] = old;
@@ -717,6 +826,9 @@ impl Draft {
             }
             _ => {}
         }
+        if self.editing_text() {
+            return None;
+        }
         let i = self.doc.selected?;
         let m = &self.doc.marks[i];
         let empty = match &m.geometry {
@@ -735,13 +847,7 @@ impl Draft {
         None
     }
 
-    pub fn draw(
-        &self,
-        cr: &cairo::Context,
-        w: i32,
-        h: i32,
-        text: Option<(Point, String, bool)>,
-    ) -> Result<(), cairo::Error> {
+    pub fn draw(&self, cr: &cairo::Context, w: i32, h: i32) -> Result<(), cairo::Error> {
         let t = self.transform((w as f64, h as f64));
         let unit = 1. / t.scale;
         cr.save()?;
@@ -754,24 +860,18 @@ impl Draft {
         cr.push_group();
         // Replace edited text in its original layer, leaving the document untouched.
         let marks = &self.doc.marks;
-        let editing_text = text.is_some();
-        if let Some((origin, value, existing)) = text {
-            let preview = self.text_mark(origin, value, existing);
+        if let Some(text) = &self.text {
             let (before, after) = match self.doc.selected {
-                Some(i) if existing => (&marks[..i], &marks[i + 1..]),
+                Some(i) if text.existing => (&marks[..i], &marks[i + 1..]),
                 _ => (&marks[..], &[][..]),
             };
-            let layers = before.iter().chain([&preview]).chain(after);
+            let layers = before.iter().chain([&text.mark]).chain(after);
             export::paint_layers(cr, &self.source, layers)?;
         } else {
             export::paint_layers(cr, &self.source, marks.iter())?;
         }
         cr.pop_group_to_source()?;
         cr.paint()?;
-        if editing_text {
-            cr.restore()?;
-            return cr.restore();
-        }
         cr.set_line_width(unit);
         cr.set_source_rgba(1., 0.25, 0.65, 0.95);
         if let Some(x) = self.guides[0] {
@@ -784,7 +884,7 @@ impl Draft {
         }
         cr.stroke()?;
         cr.restore()?;
-        let selected = self.doc.current();
+        let selected = self.active_mark();
         let bounds = self
             .crop
             .map(|r| {
@@ -801,7 +901,10 @@ impl Draft {
                 || selected.is_some_and(|m| {
                     matches!(
                         m.geometry,
-                        Geometry::Cutout(_) | Geometry::Rectangle(..) | Geometry::Ellipse(..)
+                        Geometry::Cutout(_)
+                            | Geometry::Text(..)
+                            | Geometry::Rectangle(..)
+                            | Geometry::Ellipse(..)
                     )
                 });
             let pad = if exact { 0. } else { 5. * unit };
@@ -1079,7 +1182,7 @@ mod tests {
         ] {
             let mut d = blank();
             d.change_tool(tool);
-            for y in [20., 100.] {
+            for (y, value) in [(30., 12.), (100., 16.)] {
                 if let Some(origin) = d.begin(view, 20., y) {
                     d.place_text(origin, "Sample".into(), false);
                 } else {
@@ -1087,22 +1190,30 @@ mod tests {
                     d.end();
                 }
                 assert_eq!(d.tool, tool);
-                let before = d.doc.current().unwrap().clone();
-                d.edit_style(|s| s.width = 10.);
+                if tool == Tool::Text {
+                    d.edit_style(|s| s.text_size = value);
+                } else {
+                    d.edit_style(|s| s.width = value);
+                }
                 d.change_tool(Tool::Eyedropper);
                 assert_eq!(d.picker, Some(Picker::Color));
                 d.begin(view, 200., 40.);
                 assert_eq!(d.picker, None);
                 assert_eq!(d.tool, tool);
-                assert_eq!(d.doc.current(), Some(&before));
+                assert_eq!(d.doc.current().unwrap().style, d.style);
+                assert_eq!(
+                    d.active_style().color,
+                    d.image.color(Point { x: 200., y: 40. })
+                );
             }
             assert_eq!(d.doc.marks.len(), 2);
-            assert_eq!(d.doc.marks[0].style, Style::default());
-            assert_eq!(
-                d.doc.marks[1].style.color,
-                d.image.color(Point { x: 200., y: 40. })
-            );
-            assert_eq!(d.doc.marks[1].style.width, 10.);
+            for (mark, value) in d.doc.marks.iter().zip([12., 16.]) {
+                if tool == Tool::Text {
+                    assert_eq!(mark.style.text_size, value);
+                } else {
+                    assert_eq!(mark.style.width, value);
+                }
+            }
             d.duplicate();
             assert_eq!(d.tool, tool);
             d.history(false);
@@ -1114,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_handles_edit_geometry_while_style_changes_wait_for_the_next_shape() {
+    fn shape_handles_and_fill_controls_edit_the_current_shape() {
         let mut d = blank();
         let view = (300., 200.);
         d.change_tool(Tool::Rectangle);
@@ -1135,7 +1246,7 @@ mod tests {
         d.end();
         let first = d.doc.current().unwrap();
         assert_eq!(first.bounds(), Some((30., 20., 130., 60.)));
-        assert_eq!(first.style, Style::default());
+        assert_eq!(first.style, next);
         assert_eq!(d.tool, Tool::Rectangle);
         d.begin(view, 56., 36.);
         d.update(view, 18., 8.);
@@ -1145,11 +1256,103 @@ mod tests {
         d.change_tool(Tool::Select);
         d.edit_style(|s| s.set_outline(false));
         assert!(!d.active_style().outline);
-        assert_eq!(d.style, next);
+        assert!(!d.style.outline);
         d.history(false);
         assert_eq!(*d.active_style(), next);
         d.history(true);
         assert!(!d.active_style().outline);
+    }
+
+    #[test]
+    fn reselecting_a_rectangle_only_carries_over_the_changed_property() {
+        let mut d = blank();
+        let view = (300., 200.);
+        let red = (1., 0., 0., 1.);
+        let blue = (0., 0., 1., 1.);
+        d.change_tool(Tool::Rectangle);
+        d.edit_style(|s| s.color = red);
+        d.begin(view, 20., 20.);
+        d.update(view, 80., 40.);
+        d.end();
+        d.edit_style(|s| s.width = 2.);
+        assert_eq!(d.doc.marks[0].style.width, 2.);
+        d.change_tool(Tool::Select);
+        d.begin(view, 200., 150.);
+        d.end();
+        d.edit_style(|s| s.color = blue);
+        d.begin(view, 60., 20.);
+        d.end();
+        assert_eq!(d.active_style().color, red);
+        assert_eq!(d.style.color, blue);
+        d.edit_style(|s| s.width = 6.);
+        assert_eq!(d.doc.marks[0].style.color, red);
+        assert_eq!(d.doc.marks[0].style.width, 6.);
+        d.history(false);
+        assert_eq!(d.active_style().width, 2.);
+        d.history(true);
+        assert_eq!(d.active_style().width, 6.);
+        d.change_tool(Tool::Rectangle);
+        d.begin(view, 140., 90.);
+        d.update(view, 80., 40.);
+        d.end();
+        assert_eq!(d.doc.marks[1].style.color, blue);
+        assert_eq!(d.doc.marks[1].style.width, 6.);
+    }
+
+    #[test]
+    fn wide_strokes_do_not_block_placing_text_next_to_a_label() {
+        let mut d = blank();
+        d.edit_style(|s| s.width = 100.);
+        d.change_tool(Tool::Text);
+        d.place_text(Point { x: 20., y: 80. }, "First".into(), false);
+        let (_, top, right, bottom) = d.doc.marks[0].bounds().unwrap();
+        let p = Point {
+            x: right + 15.,
+            y: (top + bottom) / 2.,
+        };
+        assert_eq!(d.begin((300., 200.), p.x, p.y), Some(p));
+    }
+
+    #[test]
+    fn text_click_drag_and_double_click_reuse_the_existing_label() {
+        let view = (300., 200.);
+        for tool in [Tool::Text, Tool::Select] {
+            let mut d = blank();
+            d.change_tool(Tool::Text);
+            let origin = d.begin(view, 90., 90.).unwrap();
+            d.place_text(origin, "First".into(), false);
+            let first = d.doc.marks[0].clone();
+            let other = d.begin(view, 190., 150.).unwrap();
+            d.place_text(other, "Other".into(), false);
+            d.edit_style(|s| s.text_size = 16.);
+            d.edit_style(|s| s.color = (0., 0., 1., 1.));
+            let second = d.doc.marks[1].clone();
+            d.change_tool(tool);
+            d.zoom = 2.;
+            let (l, t, r, b) = first.bounds().unwrap();
+            let (x, y) = d.transform(view).widget_point(((l + r) / 2., (t + b) / 2.));
+            assert_eq!(d.cursor(view, Some((x, y))), "move");
+            assert_eq!(d.begin(view, x, y), None);
+            d.end();
+            assert_eq!(d.active_style(), &first.style);
+            assert_eq!(d.style, second.style);
+            assert_eq!(d.begin(view, x, y), None);
+            d.update(view, 40., 20.);
+            d.end();
+            let mut moved = first.clone();
+            moved.translate(20., 10.);
+            assert_eq!(d.doc.current(), Some(&moved));
+            d.history(false);
+            assert_eq!(d.doc.current(), Some(&first));
+            d.history(true);
+            assert_eq!(d.doc.current(), Some(&moved));
+            d.begin(view, x + 40., y + 20.);
+            let (_, value) = d.double_click(view, x + 40., y + 20.).unwrap();
+            assert_eq!(value, "First");
+            assert!(!d.busy());
+            assert_eq!(d.tool, tool);
+            assert_eq!(d.doc.marks, vec![moved, second]);
+        }
     }
 
     #[test]
@@ -1315,41 +1518,87 @@ mod tests {
     }
     #[test]
     fn text_preview_matches_apply_without_changing_history() {
-        fn pixels(d: &Draft, text: Option<(Point, String, bool)>) -> Vec<u8> {
+        fn pixels(d: &Draft) -> Vec<u8> {
             let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 200).unwrap();
             let cr = cairo::Context::new(&surface).unwrap();
-            d.draw(&cr, 300, 200, text).unwrap();
+            d.draw(&cr, 300, 200).unwrap();
             drop(cr);
             surface.take_data().unwrap().to_vec()
         }
 
         let mut d = blank();
-        let blank_pixels = pixels(&d, None);
+        let blank_pixels = pixels(&d);
         let p = Point { x: 295., y: 2. };
-        let first = pixels(&d, Some((p, "Test".into(), false)));
-        assert!(first != blank_pixels);
+        d.start_text(p, false);
+        let frame = pixels(&d);
+        assert!(frame != blank_pixels);
+        assert_eq!(d.active_mark().unwrap().handles().len(), 8);
+        d.update_text("Test".into());
+        let first = pixels(&d);
+        assert!(first != frame);
         assert!(!d.doc.dirty() && !d.doc.can_undo());
-        d.place_text(p, "Test".into(), false);
-        d.doc.select(None);
-        assert!(pixels(&d, None) == first);
-
-        d.doc.select(Some(0));
-        let Geometry::Text(origin, _) = d.doc.current().unwrap().geometry else {
-            unreachable!()
-        };
+        d.finish_text(true);
+        assert!(pixels(&d) == first);
         d.style.text_size = 60.;
-        assert!(pixels(&d, Some((origin, String::new(), true))) == blank_pixels);
-        let edited = pixels(&d, Some((origin, "New label".into(), true)));
+        d.start_text(p, true);
+        d.update_text(String::new());
+        assert!(pixels(&d) == frame);
+        d.update_text("New label".into());
+        let edited = pixels(&d);
         assert!(edited != first);
-        d.doc.select(None);
-        assert!(pixels(&d, None) == first);
-        d.doc.select(Some(0));
-        d.place_text(origin, "New label".into(), true);
-        d.doc.select(None);
-        assert!(pixels(&d, None) == edited);
+        d.finish_text(false);
+        assert!(pixels(&d) == first);
+        d.place_text(p, "New label".into(), true);
+        assert!(pixels(&d) == edited);
         d.doc.history(false);
-        d.doc.select(None);
-        assert!(pixels(&d, None) == first);
+        assert!(pixels(&d) == first);
+    }
+
+    #[test]
+    fn text_frame_resize_and_formatting_are_one_cancellable_edit() {
+        let mut d = blank();
+        let view = (300., 200.);
+        let p = Point { x: 20., y: 40. };
+        d.start_text(p, false);
+        let corner = d.active_mark().unwrap().handles()[2];
+        d.begin(view, corner.x, corner.y);
+        d.update(view, 90., 40.);
+        d.end();
+        let resized = d.active_mark().unwrap().handles()[2];
+        assert_eq!(
+            resized,
+            Point {
+                x: corner.x + 90.,
+                y: corner.y + 40.
+            }
+        );
+        d.update_text("A label\nTwo lines".into());
+        d.edit_style(|s| s.wrap = true);
+        d.edit_style(|s| s.bold = true);
+        assert!(!d.doc.can_undo() && !d.style.bold);
+        let preview = d.active_mark().unwrap().clone();
+        d.finish_text(true);
+        assert_eq!(d.doc.current(), Some(&preview));
+        assert!(d.style.bold && d.style.wrap);
+        d.history(false);
+        assert!(!d.doc.dirty());
+        d.history(true);
+        d.start_text(p, true);
+        d.update_text("Discard me".into());
+        d.edit_style(|s| s.italic = true);
+        d.begin(view, 60., 40.);
+        d.update(view, 15., 20.);
+        d.end();
+        d.finish_text(false);
+        assert!(!d.style.italic);
+        assert_eq!(d.doc.current(), Some(&preview));
+        let right = preview.handles()[5];
+        d.begin(view, right.x, right.y);
+        d.update(view, -50., 0.);
+        d.end();
+        assert_eq!(d.doc.current().unwrap().handles()[5].x, right.x - 50.);
+        d.history(false);
+        assert_eq!(d.doc.current(), Some(&preview));
     }
 
     #[test]
@@ -1362,6 +1611,33 @@ mod tests {
         assert!(t >= 0. && r <= 300.);
         d.doc.history(false);
         assert!(matches!(&d.doc.current().unwrap().geometry,Geometry::Text(_,s) if s=="Test"));
+        let before = d.doc.marks[0].clone();
+        d.edit_style(|s| s.text_size = 55.);
+        let (_, top, right, _) = d.doc.marks[0].bounds().unwrap();
+        assert!(top >= 0. && right <= 300.);
+        d.history(false);
+        assert_eq!(d.doc.current(), Some(&before));
+        d.history(true);
+        assert_eq!(d.active_style().text_size, 55.);
+
+        d.edit_style(|s| {
+            s.bold = true;
+            s.italic = true;
+            s.underline = true;
+            s.wrap = true;
+            s.text_size = 20.;
+        });
+        d.place_text(p, "Test multiple words\nÇığ".into(), true);
+        d.doc.select(None);
+        let preview = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 200).unwrap();
+        d.draw(&cairo::Context::new(&preview).unwrap(), 300, 200)
+            .unwrap();
+        let bytes = std::thread::spawn(move || d.image.render(&d.doc.marks, ExportFormat::Png))
+            .join()
+            .unwrap()
+            .unwrap();
+        let png = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(bytes)).unwrap();
+        assert!(preview.take_data().unwrap().as_ref() == png.take_data().unwrap().as_ref());
     }
     #[test]
     fn arrow_handles_bend_insert_and_undo() {

@@ -4,7 +4,7 @@ use crate::annotation::{Fill, Rgba};
 pub(super) struct Controls {
     pub work: gtk::Box,
     pub area: gtk::DrawingArea,
-    pub entry: gtk::Entry,
+    pub entry: gtk::TextView,
     pub menu: gtk::Popover,
     tools: Vec<(Tool, gtk::ToggleButton)>,
     undo: gtk::Button,
@@ -27,6 +27,10 @@ pub(super) struct Controls {
     pick_fill: gtk::Button,
     width: gtk::SpinButton,
     text_size: gtk::SpinButton,
+    bold: gtk::ToggleButton,
+    italic: gtk::ToggleButton,
+    underline: gtk::ToggleButton,
+    wrap: gtk::CheckButton,
     line: gtk::Box,
     font: gtk::Box,
     snap: gtk::CheckButton,
@@ -151,6 +155,29 @@ impl Controls {
         let font = row();
         font.append(&gtk::Label::new(Some("Size")));
         font.append(&text_size);
+        let formats = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        formats.add_css_class("linked");
+        let format = |markup: &str, name: &str| {
+            let label = gtk::Label::new(None);
+            label.set_markup(markup);
+            let button = gtk::ToggleButton::builder()
+                .child(&label)
+                .tooltip_text(name)
+                .focus_on_click(false)
+                .build();
+            formats.append(&button);
+            button
+        };
+        let bold = format("<b>B</b>", "Bold");
+        let italic = format("<i>I</i>", "Italic");
+        let underline = format("<u>U</u>", "Underline");
+        let wrap = gtk::CheckButton::with_label("Word wrap");
+        wrap.set_tooltip_text(Some(
+            "Wrap words to fit the text box. Enter always starts a new line.",
+        ));
+        wrap.set_focus_on_click(false);
+        font.append(&formats);
+        font.append(&wrap);
         let snap = gtk::CheckButton::with_label("Snap");
         let source = gtk::DropDown::from_strings(&["Everything visible", "Original image only"]);
         source.set_tooltip_text(Some(
@@ -239,14 +266,24 @@ impl Controls {
         let options = scroller(&controls);
         let entry_row = row();
         margins(&entry_row);
-        let entry = gtk::Entry::builder()
-            .placeholder_text("Enter text…")
+        let entry = gtk::TextView::builder()
+            .accepts_tab(false)
+            .left_margin(6)
+            .right_margin(6)
+            .top_margin(4)
+            .bottom_margin(4)
+            .tooltip_text("Enter starts a new line. Ctrl+Enter applies the text.")
+            .build();
+        let input = gtk::ScrolledWindow::builder()
+            .child(&entry)
+            .has_frame(true)
+            .min_content_height(54)
             .hexpand(true)
             .build();
-        let apply = button("Apply text", "Apply (Enter)");
+        let apply = button("Apply text", "Apply (Ctrl+Enter)");
         apply.add_css_class("suggested-action");
         let dismiss = button("Cancel", "Cancel text editing (Esc)");
-        entry_row.append(&entry);
+        entry_row.append(&input);
         entry_row.append(&dismiss);
         entry_row.append(&apply);
         let prompt = row();
@@ -285,8 +322,8 @@ impl Controls {
         status.add_css_class("dim-label");
         margins(&status);
         work.append(&bar);
-        work.append(&options);
         work.append(&entry_row);
+        work.append(&options);
         work.append(&prompt);
         work.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         work.append(&area);
@@ -318,6 +355,10 @@ impl Controls {
             pick_fill,
             width,
             text_size,
+            bold,
+            italic,
+            underline,
+            wrap,
             line,
             font,
             snap,
@@ -368,13 +409,14 @@ impl Editor {
         let blocked = self.prompt.get().is_some();
         // Disabling the canvas can synchronously cancel a GTK drag. Do this
         // before borrowing the document for toolbar and hint updates.
-        ui.area.set_sensitive(!blocked && self.text.get().is_none());
+        ui.area.set_sensitive(!blocked);
         let d = self.draft.borrow();
+        let editing = d.editing_text();
         let current = d.doc.current();
         let cut = matches!(current.map(|m| &m.geometry), Some(Geometry::Cutout(_)));
         let repair =
             matches!(current.map(|m|&m.geometry),Some(Geometry::Cutout(c)) if c.repair.is_some());
-        let text = self.text.get().is_some()
+        let text = editing
             || d.tool == Tool::Text
             || matches!(current.map(|m| &m.geometry), Some(Geometry::Text(..)));
         let styled = (!cut && current.is_some())
@@ -385,11 +427,11 @@ impl Editor {
                 Some(Geometry::Rectangle(..) | Geometry::Ellipse(..))
             );
         ui.prompt.set_visible(blocked);
-        ui.bar.set_sensitive(!blocked && self.text.get().is_none());
-        ui.options
-            .set_visible(!blocked && self.text.get().is_none());
-        ui.entry_row
-            .set_visible(!blocked && self.text.get().is_some());
+        ui.bar.set_sensitive(!blocked);
+        ui.bar.set_visible(!editing);
+        ui.options.set_visible(!blocked);
+        ui.copy.set_visible(!editing);
+        ui.entry_row.set_visible(!blocked && editing);
         let active = if d.picker.is_some() {
             Tool::Eyedropper
         } else {
@@ -430,6 +472,15 @@ impl Editor {
         ui.color.set_rgba(&as_color(style.color));
         ui.width.set_value(style.width);
         ui.text_size.set_value(style.text_size);
+        ui.bold.set_active(style.bold);
+        ui.italic.set_active(style.italic);
+        ui.underline.set_active(style.underline);
+        ui.wrap.set_active(style.wrap);
+        ui.entry.set_wrap_mode(if style.wrap {
+            gtk::WrapMode::WordChar
+        } else {
+            gtk::WrapMode::None
+        });
         ui.cycle
             .set_visible(d.crop.is_some() && d.candidates.len() > 1);
         ui.source
@@ -438,8 +489,8 @@ impl Editor {
         ui.snap
             .set_visible(cut || d.crop.is_some() || d.tool == Tool::Move);
         ui.duplicate
-            .set_visible(current.is_some() || d.crop.is_some());
-        ui.delete.set_visible(current.is_some());
+            .set_visible(!editing && (current.is_some() || d.crop.is_some()));
+        ui.delete.set_visible(!editing && current.is_some());
         ui.delete.set_label(if d.doc.node.is_some() {
             "Delete bend"
         } else {
@@ -454,8 +505,8 @@ impl Editor {
             None
         } else if blocked {
             Some("Esc to keep editing")
-        } else if self.text.get().is_some() {
-            Some("Enter to apply text   ·   Esc to cancel")
+        } else if editing {
+            Some("Drag handles to resize   ·   Enter for a new line   ·   Ctrl+Enter to apply   ·   Esc to cancel")
         } else if let Some(picker) = d.picker {
             Some(match picker {
                 Picker::Color => "Click the image to sample a color   ·   Esc to cancel",
@@ -485,7 +536,7 @@ impl Editor {
         } else if matches!(current.map(|m| &m.geometry), Some(Geometry::Arrow(_))) {
             Some("Drag a blue dot to bend   ·   Double-click the arrow to add a point   ·   Delete removes a selected bend")
         } else if d.tool == Tool::Text {
-            Some("Click to place text")
+            Some("Click to add text   ·   Drag a label to move it   ·   Double-click to edit")
         } else if text {
             Some("Double-click to edit text   ·   Drag to reposition")
         } else {
@@ -516,37 +567,41 @@ impl Editor {
     pub(super) fn dismiss_prompt(&self) {
         self.prompt.take();
         self.refresh();
-        if self.text.get().is_some() {
+        self.focus_editor();
+    }
+    pub(super) fn focus_editor(&self) {
+        if self.draft.borrow().editing_text() {
             self.ui.entry.grab_focus();
         } else {
             self.ui.area.grab_focus();
         }
     }
     pub(super) fn edit_text(&self, origin: Point, value: Option<String>) {
-        self.text.set(Some((origin, value.is_some())));
-        self.ui.entry.set_text(value.as_deref().unwrap_or(""));
+        let buffer = self.ui.entry.buffer();
+        buffer.set_text(value.as_deref().unwrap_or(""));
+        self.draft.borrow_mut().start_text(origin, value.is_some());
         self.refresh();
         self.ui.entry.grab_focus();
-        self.ui.entry.select_region(0, -1);
+        buffer.select_range(&buffer.end_iter(), &buffer.start_iter());
     }
     pub(super) fn finish_text(&self, apply: bool) {
-        let Some((origin, existing)) = self.text.get() else {
+        let buffer = self.ui.entry.buffer();
+        if apply
+            && buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .trim()
+                .is_empty()
+        {
+            self.hint("Enter text or press Esc to cancel.");
+            self.ui.entry.grab_focus();
             return;
-        };
-        if apply {
-            let value = self.ui.entry.text().to_string();
-            if value.trim().is_empty() {
-                self.hint("Enter text or press Esc to cancel.");
-                return;
-            }
-            self.draft.borrow_mut().place_text(origin, value, existing);
         }
-        self.text.take();
-        self.ui.entry.set_text("");
+        self.draft.borrow_mut().finish_text(apply);
+        buffer.set_text("");
         self.refresh();
         self.ui.area.grab_focus();
     }
-    fn style(&self, edit: impl FnOnce(&mut Style)) {
+    fn style(&self, edit: impl Fn(&mut Style)) {
         if self.syncing.get() || self.draft.borrow().busy() {
             return;
         }
@@ -652,6 +707,25 @@ impl Editor {
             self,
             move |b| e.style(|s| s.text_size = b.value())
         ));
+        for (button, set) in [
+            (
+                &ui.bold,
+                (|s: &mut Style, v| s.bold = v) as fn(&mut Style, bool),
+            ),
+            (&ui.italic, |s, v| s.italic = v),
+            (&ui.underline, |s, v| s.underline = v),
+        ] {
+            button.connect_toggled(glib::clone!(
+                #[weak(rename_to=e)]
+                self,
+                move |b| e.style(|s| set(s, b.is_active()))
+            ));
+        }
+        ui.wrap.connect_toggled(glib::clone!(
+            #[weak(rename_to=e)]
+            self,
+            move |b| e.style(|s| s.wrap = b.is_active())
+        ));
         ui.source.connect_selected_notify(glib::clone!(
             #[weak(rename_to=e)]
             self,
@@ -668,15 +742,14 @@ impl Editor {
                 e.draft.borrow_mut().snap = b.is_active();
             }
         ));
-        ui.entry.connect_changed(glib::clone!(
-            #[weak(rename_to=area)]
-            ui.area,
-            move |_| area.queue_draw()
-        ));
-        ui.entry.connect_activate(glib::clone!(
+        ui.entry.buffer().connect_changed(glib::clone!(
             #[weak(rename_to=e)]
             self,
-            move |_| e.finish_text(true)
+            move |buffer| {
+                let value = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                e.draft.borrow_mut().update_text(value.to_string());
+                e.ui.area.queue_draw();
+            }
         ));
         macro_rules! clicked {
             ($field:ident,$e:ident,$action:expr) => {
@@ -747,9 +820,7 @@ mod tests {
     use super::*;
     use crate::annotation::Rect;
 
-    #[test]
-    #[ignore = "requires a GTK display and exclusive use of the main context"]
-    fn selection_shortcuts_and_source_selector() {
+    fn test_editor() -> (Rc<Session>, Rc<Editor>) {
         gtk::init().unwrap();
         let session = Rc::new(Session {
             root: gtk::Box::new(gtk::Orientation::Vertical, 0),
@@ -765,12 +836,106 @@ mod tests {
         image.new_subpixbuf(30, 20, 40, 30).fill(0xff0000ff);
         let clipboard = glib::Object::new::<gdk::Clipboard>();
         clipboard.set_texture(&gdk::Texture::for_pixbuf(&image));
-        let editor = Editor::new(
-            &session,
-            Draft::new(image).unwrap(),
-            None,
-            clipboard.clone(),
+        let editor = Editor::new(&session, Draft::new(image).unwrap(), None, clipboard);
+        (session, editor)
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and exclusive use of the main context"]
+    fn toolbar_tracks_selection_without_copying_unrelated_defaults() {
+        let (_session, editor) = test_editor();
+        let ui = &editor.ui;
+        ui.area.allocate(300, 200, -1, None);
+        let gesture = ui
+            .area
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .find_map(|c| c.unwrap().downcast::<gtk::GestureDrag>().ok())
+            .unwrap();
+        let drag = |x: f64, y: f64, dx: f64, dy: f64| {
+            gesture.emit_by_name::<()>("drag-begin", &[&x, &y]);
+            gesture.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+            gesture.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+        };
+        editor.tool(Tool::Rectangle);
+        drag(20., 20., 70., 40.);
+        ui.width.set_value(6.);
+        ui.outline.set_active(false);
+        ui.opacity.set_value(40.);
+        {
+            let d = editor.draft.borrow();
+            let style = &d.doc.marks[0].style;
+            assert_eq!(style.width, 6.);
+            assert!(!style.outline);
+            assert_eq!(style.opacity, 0.4);
+        }
+        editor.tool(Tool::Text);
+        drag(20., 100., 0., 0.);
+        // The initial label is still empty. Widen it using its right edge.
+        drag(120., 93., 30., 0.);
+        ui.entry.buffer().set_text("First");
+        editor.finish_text(true);
+        assert_eq!(editor.draft.borrow().doc.marks[1].handles()[5].x, 150.);
+        ui.text_size.set_value(24.);
+        ui.color.set_rgba(&gdk::RGBA::RED);
+        drag(180., 150., 0., 0.);
+        ui.entry.buffer().set_text("Second");
+        editor.finish_text(true);
+        ui.text_size.set_value(32.);
+        ui.color.set_rgba(&gdk::RGBA::BLUE);
+        let mut moved = editor.draft.borrow().doc.marks[1].clone();
+        moved.translate(25., 10.);
+        drag(40., 95., 25., 10.);
+        assert!(!editor.draft.borrow().editing_text());
+        assert_eq!(ui.text_size.value(), 24.);
+        assert_eq!(ui.color.rgba(), gdk::RGBA::RED);
+        ui.text_size.set_value(36.);
+        let d = editor.draft.borrow();
+        assert_eq!(d.doc.marks[1].geometry, moved.geometry);
+        assert_eq!(d.doc.marks[1].style.text_size, 36.);
+        assert_eq!(d.doc.marks[2].style.text_size, 32.);
+        assert_eq!(d.style.text_size, 36.);
+        assert_eq!(d.style.color, rgba(gdk::RGBA::BLUE));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and exclusive use of the main context"]
+    fn multiline_entry_and_formatting_apply_or_cancel_together() {
+        let (_session, editor) = test_editor();
+        let ui = &editor.ui;
+        editor.tool(Tool::Text);
+        let p = Point { x: 20., y: 60. };
+        editor.edit_text(p, None);
+        assert!(ui.area.is_sensitive() && ui.options.get_visible() && ui.font.get_visible());
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        assert_eq!(
+            editor.key(gdk::Key::Return, gdk::ModifierType::empty()),
+            glib::Propagation::Proceed
         );
+        ui.entry.buffer().set_text("First\nSecond");
+        ui.bold.set_active(true);
+        ui.italic.set_active(true);
+        ui.underline.set_active(true);
+        ui.wrap.set_active(true);
+        assert_eq!(editor.key(gdk::Key::Return, ctrl), glib::Propagation::Stop);
+        let mark = editor.draft.borrow().doc.current().unwrap().clone();
+        let style = &mark.style;
+        assert!(style.bold && style.italic && style.underline && style.wrap);
+        assert!(matches!(&mark.geometry, Geometry::Text(_, s) if s == "First\nSecond"));
+        editor.edit_text(p, Some("First\nSecond".into()));
+        ui.bold.set_active(false);
+        ui.wrap.set_active(false);
+        ui.entry.buffer().set_text("Cancel");
+        editor.key(gdk::Key::Escape, gdk::ModifierType::empty());
+        assert!(ui.bold.is_active() && ui.wrap.is_active());
+        assert_eq!(editor.draft.borrow().doc.current(), Some(&mark));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and exclusive use of the main context"]
+    fn selection_shortcuts_and_source_selector() {
+        let (_session, editor) = test_editor();
+        let clipboard = &editor.clipboard;
         assert!(!editor.ui.source.get_visible());
         editor.modify(|d| d.change_tool(Tool::Move));
         assert!(editor.ui.source.get_visible());
