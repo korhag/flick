@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "flick"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "cairo-rs",
  "gtk4",

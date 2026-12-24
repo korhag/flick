@@ -149,6 +149,10 @@ struct State {
 }
 
 impl State {
+    fn current_file(&self) -> Option<gio::File> {
+        self.images.get(self.current).cloned()
+    }
+
     fn suspend_display(&mut self) {
         self.display_hidden = true;
         self.display_generation = self.display_generation.wrapping_add(1);
@@ -437,6 +441,50 @@ fn folder_open_error(label: &gtk::Label, detail: &str) {
         .show(parent.as_ref());
 }
 
+async fn original_folder(image: &gio::File) -> Result<gio::File, String> {
+    let folder = image
+        .parent()
+        .ok_or("The image has no containing folder.")?;
+    let info = folder
+        .query_info_future(
+            "standard::type",
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+        )
+        .await
+        .map_err(|error| format!("The image’s folder is unavailable. {error}"))?;
+    if folder.is_native() && info.file_type() != gio::FileType::Directory {
+        return Err("The image’s original folder no longer exists.".into());
+    }
+    Ok(folder)
+}
+
+async fn open_image_folder(image: &gio::File) -> Result<(), String> {
+    // Windows can select the file directly without a default app for inode/directory.
+    if cfg!(windows) && image.is_native() {
+        let launcher = gtk::FileLauncher::new(Some(image));
+        if launcher
+            .open_containing_folder_future(None::<&gtk::Window>)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        // If the image has moved, its original folder may still be available.
+        let folder = original_folder(image).await?;
+        return gtk::FileLauncher::new(Some(&folder))
+            .launch_future(None::<&gtk::Window>)
+            .await
+            .map_err(|error| format!("File Explorer could not open the folder. {error}"));
+    }
+
+    let folder = original_folder(image).await?;
+    gio::AppInfo::launch_default_for_uri_future(&folder.uri(), None::<&gio::AppLaunchContext>)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 fn start_animation(
     state: &Rc<RefCell<State>>,
     picture: &gtk::Picture,
@@ -507,7 +555,7 @@ fn show(state: &Rc<RefCell<State>>, picture: &gtk::Picture, label: &gtk::Label) 
     }
     let (file, pending, loader, generation, cancel) = {
         let mut state = state.borrow_mut();
-        let Some(file) = state.images.get(state.current).cloned() else {
+        let Some(file) = state.current_file() else {
             return;
         };
         let uri = file.uri().to_string();
@@ -1311,38 +1359,15 @@ impl Windows {
             let menu = menu.clone();
             open_folder.connect_clicked(move |_| {
                 menu.popdown();
-                let folder = state
-                    .borrow()
-                    .images
-                    .get(state.borrow().current)
-                    .and_then(gio::File::parent);
-                let Some(folder) = folder else {
+                let Some(image) = state.borrow().current_file() else {
                     folder_open_error(&label, "The image has no containing folder.");
                     return;
                 };
                 let label = label.clone();
                 glib::MainContext::default().spawn_local(async move {
-                    let result = folder
-                        .query_info_future(
-                            "standard::type",
-                            gio::FileQueryInfoFlags::NONE,
-                            glib::Priority::DEFAULT,
-                        )
-                        .await;
-                    if let Err(error) = result {
-                        folder_open_error(&label, &error.to_string());
-                        return;
+                    if let Err(detail) = open_image_folder(&image).await {
+                        folder_open_error(&label, &detail);
                     }
-                    gio::AppInfo::launch_default_for_uri_async(
-                        &folder.uri(),
-                        None::<&gio::AppLaunchContext>,
-                        None::<&gio::Cancellable>,
-                        move |result| {
-                            if let Err(error) = result {
-                                folder_open_error(&label, &error.to_string());
-                            }
-                        },
-                    );
                 });
             });
         }
@@ -2696,6 +2721,32 @@ impl Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_folder_keeps_the_current_image_across_navigation() {
+        let mut state = State::default();
+        assert!(state.current_file().is_none());
+        let image = gio::File::for_path("İzmir, Line 2.jpg");
+        state.images = vec![gio::File::for_path("İzmir, Line 1.jpg"), image.clone()];
+        state.current = 1;
+        let target = state.current_file().unwrap();
+        assert!(state.step(-1));
+        assert!(target.equal(&image));
+        assert!(!target.equal(&state.current_file().unwrap()));
+    }
+
+    #[test]
+    fn moved_image_falls_back_only_to_an_available_folder() {
+        let path = std::env::temp_dir().join(format!("flick-folder-{}", std::process::id()));
+        let folder = gio::File::for_path(&path);
+        let image = folder.child("moved.jpg");
+        let context = glib::MainContext::new();
+        std::fs::create_dir(&path).unwrap();
+        let found = context.block_on(original_folder(&image)).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        assert!(found.equal(&folder));
+        assert!(context.block_on(original_folder(&image)).is_err());
+    }
 
     #[test]
     fn batches_insert_in_natural_order_without_duplicates() {

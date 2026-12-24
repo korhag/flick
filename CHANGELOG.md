@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.57] - 2026-12-24
+
+### Fixed
+
+- On Windows, **Open Folder** now opens File Explorer with the current image selected. If the image has moved, Flick opens its original folder when available.
+
 ## [0.1.56] - 2026-12-24
 
 ### Changed
