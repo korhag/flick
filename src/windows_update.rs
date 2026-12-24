@@ -197,6 +197,24 @@ impl Drop for TemporaryFile {
     }
 }
 
+/// Check only the installed copy. A developer may have other builds open.
+pub fn check_install_target(executable: &Path) -> io::Result<()> {
+    if executable.try_exists()? && other_viewers_running(&executable.canonicalize()?, 0)? {
+        return Err(io::Error::other(
+            "Close the installed Flick windows before reinstalling.",
+        ));
+    }
+    Ok(())
+}
+
+/// Require both the Windows version resource and the running viewer to agree.
+pub fn verify_install(executable: &Path) -> io::Result<String> {
+    let version = Version::read(executable)
+        .ok_or_else(|| io::Error::other("Cannot read the Flick build version."))?;
+    validate_startup(executable, version)?;
+    Ok(version.to_string())
+}
+
 fn validate_startup(staged: &Path, version: Version) -> io::Result<()> {
     let mut child = Command::new(staged)
         .arg("--version")

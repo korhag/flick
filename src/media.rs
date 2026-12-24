@@ -662,6 +662,35 @@ pub fn bind_thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run the Windows test executable with just the installed Flick bin directory
+    // on PATH to check the deployed DLLs and loader cache without MSYS2.
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_decodes_jpeg_png_and_webp() {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(&[255, 0, 0], 1, 1, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let png = include_bytes!("../assets/icons/hicolor/256x256/apps/io.github.flick.Viewer.png");
+        // A 2x2 red lossless WebP test image.
+        let webp =
+            b"RIFF\x1c\0\0\0WEBPVP8L\x0f\0\0\0/\x01@\0\0\x07\x10\xf5\x8f\xfe\x07\x22\xa2\xff\x01\0";
+        for (ext, data, size) in [
+            ("jpg", jpeg.as_slice(), 1),
+            ("png", png.as_slice(), 256),
+            ("webp", webp.as_slice(), 2),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("flick-runtime-{}.{ext}", std::process::id()));
+            std::fs::write(&path, data).unwrap();
+            let result = decode_pixels(gio::File::for_path(&path), 4096, gio::Cancellable::new());
+            std::fs::remove_file(path).unwrap();
+            let image = result.unwrap_or_else(|error| panic!("Cannot load {ext}: {error}"));
+            assert_eq!((image.width, image.height), (size, size), "{ext}");
+        }
+    }
+
     #[test]
     fn animated_png_marker_follows_display_cache_invalidation() {
         let loader = Loader::default();

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.56] - 2026-12-24
+
+### Changed
+
+- Double-click `scripts\install.cmd` to build and install Flick on Windows. Setup offers to download missing build tools and image and video support on the first run. PowerShell is no longer required.
+- Setup checks that Flick starts before adding it to the Start menu and **Open with** for images. Your default apps stay the same.
+
+### Fixed
+
+- Installing from a fresh checkout now builds both Flick and its updater, even when the release folder is missing.
+
 ## [0.1.55] - 2026-12-23
 
 ### Added
